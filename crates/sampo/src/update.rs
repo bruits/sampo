@@ -2,7 +2,7 @@
 
 use crate::cli::UpdateArgs;
 use crate::ui::{log_info, log_success_value, log_warning, prompt_theme};
-use crate::version_check::CURRENT_VERSION;
+use crate::version_check::{CURRENT_VERSION, TAG_PREFIX};
 use sampo_core::errors::{Result, SampoError};
 use self_update::backends::github::{ReleaseList, Update};
 use self_update::update::Release;
@@ -11,7 +11,6 @@ use semver::Version;
 const REPO_OWNER: &str = "bruits";
 const REPO_NAME: &str = "sampo";
 const BIN_NAME: &str = "sampo";
-const TAG_PREFIX: &str = "sampo-v";
 
 /// Runs the update command.
 ///
@@ -61,7 +60,7 @@ fn fetch_sampo_releases() -> Result<Vec<Release>> {
     Ok(releases)
 }
 
-/// Filters releases to only those matching the `sampo-v<version>` tag pattern
+/// Filters releases to only those matching the `cargo-sampo-v<version>` tag pattern
 /// and returns the one with the highest semver version.
 ///
 /// When `include_prerelease` is false, pre-release versions are excluded
@@ -84,7 +83,7 @@ fn find_latest_sampo_release(releases: &[Release], include_prerelease: bool) -> 
         })
 }
 
-/// Parses a semver version from a tag like `sampo-v0.13.0`.
+/// Parses a semver version from a tag like `cargo-sampo-v0.13.0`.
 fn parse_version_from_tag(tag: &str) -> Result<Version> {
     let version_str = tag
         .strip_prefix(TAG_PREFIX)
@@ -130,13 +129,13 @@ mod tests {
 
     #[test]
     fn parse_version_from_valid_tag() {
-        let v = parse_version_from_tag("sampo-v0.13.0").unwrap();
+        let v = parse_version_from_tag("cargo-sampo-v0.13.0").unwrap();
         assert_eq!(v, Version::new(0, 13, 0));
     }
 
     #[test]
     fn parse_version_from_prerelease_tag() {
-        let v = parse_version_from_tag("sampo-v1.0.0-alpha.1").unwrap();
+        let v = parse_version_from_tag("cargo-sampo-v1.0.0-alpha.1").unwrap();
         assert_eq!(v.major, 1);
         assert_eq!(v.minor, 0);
         assert_eq!(v.patch, 0);
@@ -151,7 +150,7 @@ mod tests {
 
     #[test]
     fn parse_version_rejects_invalid_version() {
-        let result = parse_version_from_tag("sampo-vnot-a-version");
+        let result = parse_version_from_tag("cargo-sampo-vnot-a-version");
         assert!(result.is_err());
     }
 
@@ -159,17 +158,17 @@ mod tests {
     fn find_latest_selects_highest_stable_version_by_default() {
         let releases = vec![
             Release {
-                name: "sampo-v0.12.0".to_string(),
+                name: "cargo-sampo-v0.12.0".to_string(),
                 version: "0.12.0".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v0.13.0".to_string(),
+                name: "cargo-sampo-v0.13.0".to_string(),
                 version: "0.13.0".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v0.11.0".to_string(),
+                name: "cargo-sampo-v0.11.0".to_string(),
                 version: "0.11.0".to_string(),
                 ..Default::default()
             },
@@ -181,55 +180,55 @@ mod tests {
         ];
 
         let latest = find_latest_sampo_release(&releases, false).unwrap();
-        assert_eq!(latest.name, "sampo-v0.13.0");
+        assert_eq!(latest.name, "cargo-sampo-v0.13.0");
     }
 
     #[test]
     fn find_latest_excludes_prerelease_by_default() {
         let releases = vec![
             Release {
-                name: "sampo-v0.13.0".to_string(),
+                name: "cargo-sampo-v0.13.0".to_string(),
                 version: "0.13.0".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v1.0.0-alpha.1".to_string(),
+                name: "cargo-sampo-v1.0.0-alpha.1".to_string(),
                 version: "1.0.0-alpha.1".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v1.0.0-beta.2".to_string(),
+                name: "cargo-sampo-v1.0.0-beta.2".to_string(),
                 version: "1.0.0-beta.2".to_string(),
                 ..Default::default()
             },
         ];
 
         let latest = find_latest_sampo_release(&releases, false).unwrap();
-        assert_eq!(latest.name, "sampo-v0.13.0");
+        assert_eq!(latest.name, "cargo-sampo-v0.13.0");
     }
 
     #[test]
     fn find_latest_includes_prerelease_when_enabled() {
         let releases = vec![
             Release {
-                name: "sampo-v0.13.0".to_string(),
+                name: "cargo-sampo-v0.13.0".to_string(),
                 version: "0.13.0".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v1.0.0-alpha.1".to_string(),
+                name: "cargo-sampo-v1.0.0-alpha.1".to_string(),
                 version: "1.0.0-alpha.1".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v1.0.0-beta.2".to_string(),
+                name: "cargo-sampo-v1.0.0-beta.2".to_string(),
                 version: "1.0.0-beta.2".to_string(),
                 ..Default::default()
             },
         ];
 
         let latest = find_latest_sampo_release(&releases, true).unwrap();
-        assert_eq!(latest.name, "sampo-v1.0.0-beta.2");
+        assert_eq!(latest.name, "cargo-sampo-v1.0.0-beta.2");
     }
 
     #[test]
@@ -248,12 +247,12 @@ mod tests {
     fn find_latest_returns_error_when_only_prereleases_and_not_included() {
         let releases = vec![
             Release {
-                name: "sampo-v1.0.0-alpha.1".to_string(),
+                name: "cargo-sampo-v1.0.0-alpha.1".to_string(),
                 version: "1.0.0-alpha.1".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v1.0.0-beta.1".to_string(),
+                name: "cargo-sampo-v1.0.0-beta.1".to_string(),
                 version: "1.0.0-beta.1".to_string(),
                 ..Default::default()
             },
@@ -269,18 +268,18 @@ mod tests {
     fn find_latest_ignores_invalid_versions() {
         let releases = vec![
             Release {
-                name: "sampo-vinvalid".to_string(),
+                name: "cargo-sampo-vinvalid".to_string(),
                 version: "invalid".to_string(),
                 ..Default::default()
             },
             Release {
-                name: "sampo-v0.10.0".to_string(),
+                name: "cargo-sampo-v0.10.0".to_string(),
                 version: "0.10.0".to_string(),
                 ..Default::default()
             },
         ];
 
         let latest = find_latest_sampo_release(&releases, false).unwrap();
-        assert_eq!(latest.name, "sampo-v0.10.0");
+        assert_eq!(latest.name, "cargo-sampo-v0.10.0");
     }
 }

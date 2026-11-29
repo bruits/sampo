@@ -388,9 +388,12 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
             .map_err(|e| SampoError::Publish(format!("failed to clean dist directory: {}", e)))?;
     }
 
-    // Build the package using uv build
+    // Build the package using uv build. A workspace member otherwise builds into the
+    // workspace root's `dist/`.
     let mut build_cmd = Command::new("uv");
-    build_cmd.arg("build").current_dir(manifest_dir);
+    build_cmd
+        .args(["build", "--out-dir", "dist"])
+        .current_dir(manifest_dir);
 
     println!("Running: {}", format_command_display(&build_cmd));
 

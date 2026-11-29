@@ -20,8 +20,8 @@ const REQUEST_TIMEOUT_SECS: u64 = 3;
 const REPO_OWNER: &str = "bruits";
 const REPO_NAME: &str = "sampo";
 
-/// Tag prefix for Sampo CLI releases.
-const TAG_PREFIX: &str = "sampo-v";
+/// Tag prefix of the CLI's GitHub releases, as `tag_format` in `.sampo/config.toml` renders it.
+pub const TAG_PREFIX: &str = "cargo-sampo-v";
 
 /// Current CLI version (from Cargo.toml at compile time).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -115,7 +115,7 @@ fn write_cache(version: &str) -> io::Result<()> {
 /// Returns `None` on network errors, timeouts, or parse failures—these are
 /// silently ignored since version checking is best-effort.
 ///
-/// Only considers releases matching the `sampo-v<version>` tag pattern,
+/// Only considers releases matching the `cargo-sampo-v<version>` tag pattern,
 /// excluding pre-release versions to align with `sampo update` defaults.
 fn fetch_latest_version() -> Option<String> {
     let url = format!(
@@ -137,7 +137,7 @@ fn fetch_latest_version() -> Option<String> {
 
     let releases: Vec<serde_json::Value> = response.json().ok()?;
 
-    // Find the highest stable version among sampo-v* tags
+    // Find the highest stable version among cargo-sampo-v* tags
     releases
         .iter()
         .filter_map(|release| {
@@ -248,6 +248,18 @@ mod tests {
         assert!(!is_newer("invalid", "1.0.0"));
         assert!(!is_newer("1.0.0", "invalid"));
         assert!(!is_newer("", "1.0.0"));
+    }
+
+    #[test]
+    fn tag_prefix_follows_the_repository_tag_format() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // The published crate ships without the repository's Sampo config.
+        if !root.join(".sampo/config.toml").exists() {
+            return;
+        }
+        let config = sampo_core::Config::load(&root).expect("the repository's Sampo config");
+        let tag = config.build_tag_name(sampo_core::PackageKind::Cargo, "sampo", CURRENT_VERSION);
+        assert_eq!(tag, format!("{TAG_PREFIX}{CURRENT_VERSION}"));
     }
 
     #[test]
