@@ -784,13 +784,14 @@ fn rerun_with_a_tag_at_head(
     existing: Option<&'static str>,
     upload_status: &'static str,
 ) -> (TestWorkspace, Output, Vec<String>) {
-    rerun_with_a_tag_at_head_and_assets(existing, upload_status, RELEASE_ASSETS)
+    rerun_with_a_tag_at_head_and_assets(existing, upload_status, RELEASE_ASSETS, "true")
 }
 
 fn rerun_with_a_tag_at_head_and_assets(
     existing: Option<&'static str>,
     upload_status: &'static str,
     release_assets: &str,
+    create_github_release: &str,
 ) -> (TestWorkspace, Output, Vec<String>) {
     let ws = TestWorkspace::new();
     setup_publish_workspace(&ws);
@@ -817,6 +818,10 @@ fn rerun_with_a_tag_at_head_and_assets(
         "INPUT_RELEASE_ASSETS".to_string(),
         release_assets.to_string(),
     );
+    env_vars.insert(
+        "INPUT_CREATE_GITHUB_RELEASE".to_string(),
+        create_github_release.to_string(),
+    );
 
     let output = run_action(&[], &env_vars, ws.path());
     let requests = requests.lock().unwrap().clone();
@@ -836,6 +841,23 @@ fn test_rerun_completes_the_release_of_a_tag_at_head() {
     );
     let outputs = parse_outputs(&ws.file_path("github_output"));
     assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
+}
+
+#[test]
+fn test_only_listed_packages_get_a_github_release() {
+    for (packages, expected_release) in [("bar, foo", true), ("bar", false)] {
+        let (_ws, output, requests) =
+            rerun_with_a_tag_at_head_and_assets(None, "201 Created", RELEASE_ASSETS, packages);
+
+        assert_success(&output);
+        assert_eq!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("POST /repos/owner/repo/releases ")),
+            expected_release,
+            "{packages:?}: {requests:?}"
+        );
+    }
 }
 
 #[test]
@@ -950,8 +972,12 @@ fn test_an_immutable_release_missing_assets_fails_without_uploading() {
 
 #[test]
 fn test_a_rerun_leaves_a_complete_immutable_release_alone() {
-    let (ws, output, requests) =
-        rerun_with_a_tag_at_head_and_assets(Some(IMMUTABLE_WITH_A), "201 Created", "dist/a.txt");
+    let (ws, output, requests) = rerun_with_a_tag_at_head_and_assets(
+        Some(IMMUTABLE_WITH_A),
+        "201 Created",
+        "dist/a.txt",
+        "true",
+    );
 
     assert_success(&output);
     assert!(
@@ -989,7 +1015,7 @@ fn test_the_draft_of_another_tag_is_left_alone() {
 #[test]
 fn test_a_release_without_assets_is_published_at_once() {
     let (_ws, output, requests) =
-        rerun_with_a_tag_at_head_and_assets(None, "201 Created", "dist/none-*.txt");
+        rerun_with_a_tag_at_head_and_assets(None, "201 Created", "dist/none-*.txt", "true");
 
     assert_success(&output);
     assert!(
@@ -1007,6 +1033,7 @@ fn test_a_rerun_reuses_the_published_release_without_assets() {
         Some(PUBLISHED_WITH_A),
         "201 Created",
         "dist/none-*.txt",
+        "true",
     );
 
     assert_success(&output);
@@ -1209,6 +1236,53 @@ fn test_publish_dry_run_shows_would_push_message() {
         Some("false"),
         "published should be false in dry-run mode"
     );
+}
+
+#[test]
+fn test_publish_dry_run_releases_only_listed_packages() {
+    let ws = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .publish_disabled()
+        .with_git()
+        .build(&ws);
+
+    let mut env_vars = FxHashMap::default();
+    env_vars.insert(
+        "GITHUB_WORKSPACE".to_string(),
+        ws.path().to_string_lossy().to_string(),
+    );
+    env_vars.insert("INPUT_COMMAND".to_string(), "publish".to_string());
+    env_vars.insert("INPUT_DRY_RUN".to_string(), "true".to_string());
+    env_vars.insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
+    env_vars.insert("GITHUB_REPOSITORY".to_string(), "owner/repo".to_string());
+    env_vars.insert("GITHUB_TOKEN".to_string(), "token".to_string());
+
+    for (packages, expected_release) in [(" bar , foo ", true), ("bar", false)] {
+        env_vars.insert(
+            "INPUT_CREATE_GITHUB_RELEASE".to_string(),
+            packages.to_string(),
+        );
+        let output = run_action(&[], &env_vars, ws.path());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{packages:?}, stdout: {stdout}");
+        assert!(
+            stdout.contains("Would push 1 new tags"),
+            "{packages:?}, stdout: {stdout}"
+        );
+        assert_eq!(
+            stdout.contains("Would create"),
+            expected_release,
+            "{packages:?}, stdout: {stdout}"
+        );
+        if expected_release {
+            assert!(
+                stdout.contains(
+                    "Would create 1 GitHub releases (skipped in dry-run mode)\n  - foo-v0.1.0"
+                ),
+                "stdout: {stdout}"
+            );
+        }
+    }
 }
 
 #[test]
