@@ -41,7 +41,7 @@ jobs:
           # Options here, see below
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}     # For Cargo packages (optional)
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }} # For Cargo packages (optional)
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}         # For npm packages (optional, not needed with trusted publishing)
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}     # For Hex packages (optional)
           UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }} # For PyPI packages via uv (optional)
