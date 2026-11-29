@@ -1,5 +1,18 @@
 # sampo-github-action
 
+## 0.23.0 — 2026-11-29
+
+### Minor changes
+
+- [56af30a](https://github.com/bruits/sampo/commit/56af30ab65e5ec2e6c327ac05d0850ae3f405843) Added support for GitHub's immutable releases to the GitHub Action's `release-assets` input. A release with assets is now published from a draft, so workflows on `release: created` no longer run for it and should listen for `release: published`. — Thanks @goulvenclech!
+- [9c6ae33](https://github.com/bruits/sampo/commit/9c6ae33e9075241c6d4bf3d9b6d555aab067a873) Added a package list to the GitHub Action's `create-github-release` input, to create GitHub Releases for those packages only. — Thanks @arthurfiorette!
+
+### Patch changes
+
+- [ac26dbc](https://github.com/bruits/sampo/commit/ac26dbc6b8c676b526f0038aea2ceef7c46860e7) Fixed the GitHub Action failing to upload a release asset that takes more than 30 seconds to send. — Thanks @goulvenclech!
+- [8494f0f](https://github.com/bruits/sampo/commit/8494f0fd88b6b3ada5adabf8a1ac682a927a96ee) In Rust (Cargo) projects, fixed `sampo publish` publishing a crate before a workspace crate it depends on only under a `[target.'cfg(…)']` table, and `sampo release` not bumping crates for those dependencies or for dev-dependencies inherited from `[workspace.dependencies]`. `sampo release` also no longer reports a range violation for a path-only dependency on a prerelease, or for a `[workspace.dependencies]` requirement it rewrites. — Thanks @jrandolf for your first contribution 🎉!
+- [ac26dbc](https://github.com/bruits/sampo/commit/ac26dbc6b8c676b526f0038aea2ceef7c46860e7) In Python (PyPI) projects, fixed `sampo publish` finding no file to upload for a uv workspace member, whose build landed in the workspace root's `dist/`. — Thanks @goulvenclech!
+
 ## 0.22.1 — 2026-11-11
 
 ### Patch changes
