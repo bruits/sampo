@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
+/// GitHub accepts assets of up to 2 GiB, too large for the client's default timeout.
+const ASSET_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Debug, Serialize)]
 struct CreatePullRequestPayload {
     title: String,
@@ -753,6 +756,7 @@ impl GitHubClient {
             .header("Accept", "application/vnd.github+json")
             .header("Content-Type", "application/octet-stream")
             .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(ASSET_UPLOAD_TIMEOUT)
             .body(asset_bytes)
             .send()
             .map_err(|e| ActionError::SampoCommandFailed {
