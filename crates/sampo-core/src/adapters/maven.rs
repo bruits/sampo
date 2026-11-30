@@ -282,20 +282,12 @@ pub(super) fn implicit_fixed_groups(members: &[&PackageInfo]) -> Vec<Vec<String>
 /// version moves with the parent whether Sampo writes it or not. An excluded member
 /// (`packages.ignore`, `ignore_unpublished`) is left out of the plan, but leaving its
 /// `<parent><version>` behind would break the reactor: Maven resolves the pin literally.
+/// `new_version_by_name` holds the planned versions of Maven packages only.
 pub(super) fn finalize_inherited_references(
     members: &[PackageInfo],
     new_version_by_name: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let maven_names: BTreeSet<&str> = members
-        .iter()
-        .filter(|m| m.kind == PackageKind::Maven)
-        .map(|m| m.name.as_str())
-        .collect();
-    let mut versions: BTreeMap<String, String> = new_version_by_name
-        .iter()
-        .filter(|(name, _)| maven_names.contains(name.as_str()))
-        .map(|(name, version)| (name.clone(), version.clone()))
-        .collect();
+    let mut versions = new_version_by_name.clone();
 
     // Settle every effective version before writing anything: a member spliced against a
     // half-settled map would keep stale pins on members settled later, and which ones

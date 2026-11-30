@@ -2245,73 +2245,6 @@ tempfile = "3.0"
         );
     }
 
-    #[test]
-    fn workspace_inherited_versions_rejects_conflicting_bumps() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let root = temp_dir.path().to_path_buf();
-
-        pin_main_branch();
-
-        fs::create_dir_all(root.join(".sampo")).unwrap();
-        fs::create_dir_all(root.join("crates/foo/src")).unwrap();
-        fs::create_dir_all(root.join("crates/bar/src")).unwrap();
-
-        fs::write(
-            root.join("Cargo.toml"),
-            r#"[workspace]
-members = ["crates/*"]
-
-[workspace.package]
-version = "1.0.0"
-
-[workspace.dependencies]
-foo = { version = "1.0.0", path = "crates/foo" }
-bar = { version = "1.0.0", path = "crates/bar" }
-"#,
-        )
-        .unwrap();
-
-        fs::write(
-            root.join("crates/foo/Cargo.toml"),
-            "[package]\nname = \"foo\"\nversion.workspace = true\n",
-        )
-        .unwrap();
-        fs::write(root.join("crates/foo/src/lib.rs"), "").unwrap();
-
-        fs::write(
-            root.join("crates/bar/Cargo.toml"),
-            "[package]\nname = \"bar\"\nversion.workspace = true\n",
-        )
-        .unwrap();
-        fs::write(root.join("crates/bar/src/lib.rs"), "").unwrap();
-
-        // Create changesets with conflicting bump levels
-        let changesets_dir = root.join(".sampo/changesets");
-        fs::create_dir_all(&changesets_dir).unwrap();
-        fs::write(
-            changesets_dir.join("bump-foo.md"),
-            "---\nfoo: minor\n---\n\nfeat: foo minor change\n",
-        )
-        .unwrap();
-        fs::write(
-            changesets_dir.join("bump-bar.md"),
-            "---\nbar: major\n---\n\nbreaking: bar major change\n",
-        )
-        .unwrap();
-
-        let result = run_release(&root, false);
-        let err = result.expect_err("should fail with conflicting workspace-inherited versions");
-        match err {
-            crate::errors::SampoError::Release(message) => {
-                assert!(
-                    message.contains("conflicting versions"),
-                    "unexpected error message: {message}"
-                );
-            }
-            other => panic!("expected Release error, got {other:?}"),
-        }
-    }
-
     /// Crates `foo` and `bar` inherit `workspace.package.version`, and `bar` can depend on `foo`.
     fn inheriting_workspace(bar_depends_on_foo: bool) -> TestWorkspace {
         let mut ws = TestWorkspace::new();
@@ -2340,7 +2273,7 @@ bar = { version = "1.0.0", path = "crates/bar" }
     #[test]
     fn workspace_inherited_versions_conflict_is_refused_before_any_write() {
         // Either two changesets or a dependency cascade can give the crates different versions.
-        for bar_depends_on_foo in [false, true] {
+        for (bar_depends_on_foo, bar_version) in [(false, "2.0.0"), (true, "1.0.1")] {
             let ws = inheriting_workspace(bar_depends_on_foo);
             ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
             if !bar_depends_on_foo {
@@ -2353,15 +2286,16 @@ bar = { version = "1.0.0", path = "crates/bar" }
                 assert_eq!(ws.file_contents(), files_before_release);
                 let error = result.unwrap_err().to_string();
                 assert!(
-                    error.contains("cargo/foo")
-                        && error.contains("cargo/bar")
-                        && error.contains("conflicting versions"),
+                    error.contains("'foo' 1.1.0")
+                        && error.contains(&format!("'bar' {bar_version}")),
                     "{error}"
                 );
             }
         }
+    }
 
-        // One inheriting crate alone is fine: the shared version moves and the others follow.
+    #[test]
+    fn releasing_one_workspace_inheriting_crate_moves_the_others_with_it() {
         let ws = inheriting_workspace(false);
         ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
         let output = ws.run_release(false).unwrap();

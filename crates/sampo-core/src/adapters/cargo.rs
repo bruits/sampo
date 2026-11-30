@@ -876,7 +876,7 @@ fn inherited_workspace_version(
     members: &[PackageInfo],
     new_version_by_name: &BTreeMap<String, String>,
 ) -> Result<Option<String>> {
-    let mut inherited: Option<(&PackageInfo, &String)> = None;
+    let mut inherited: Vec<(&str, &String)> = Vec::new();
 
     for member in members {
         if member.kind != PackageKind::Cargo {
@@ -894,21 +894,23 @@ fn inherited_workspace_version(
             continue;
         }
 
-        match inherited {
-            None => {
-                inherited = Some((member, new_version));
-            }
-            Some((first, first_version)) if first_version != new_version => {
-                return Err(SampoError::Release(format!(
-                    "'{}' and '{}' inherit workspace.package.version but would get conflicting versions {} and {}. Group them with packages.fixed, or give one an explicit version.",
-                    first.identifier, member.identifier, first_version, new_version
-                )));
-            }
-            Some(_) => {}
-        }
+        inherited.push((&member.name, new_version));
     }
 
-    Ok(inherited.map(|(_, version)| version.clone()))
+    let Some(&(_, version)) = inherited.first() else {
+        return Ok(None);
+    };
+    if inherited.iter().any(|(_, other)| *other != version) {
+        let planned: Vec<String> = inherited
+            .iter()
+            .map(|(name, version)| format!("'{name}' {version}"))
+            .collect();
+        return Err(SampoError::Release(format!(
+            "The crates that inherit workspace.package.version would get different versions: {}. Group them with packages.fixed, or give them explicit versions.",
+            planned.join(", ")
+        )));
+    }
+    Ok(Some(version.clone()))
 }
 
 /// Finalize the workspace root manifest after member manifests have been updated.

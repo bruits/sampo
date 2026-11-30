@@ -529,23 +529,24 @@ mod tests {
 
     #[test]
     fn enter_and_exit_leave_a_same_name_package_of_another_ecosystem_alone() {
+        // Each package's own version and the pin its dependent holds, as JSON pointers.
         let cases = [
             (
                 "cargo/foo",
-                "crates/foo/Cargo.toml",
-                "crates/bar/Cargo.toml",
-                "1.0.0-alpha",
+                ("crates/foo/Cargo.toml", "/package/version"),
+                ("crates/bar/Cargo.toml", "/dependencies/foo/version"),
+                ("1.0.0", "=1.0.0"),
                 ["packages/foo/package.json", "packages/baz/package.json"],
             ),
             (
                 "npm/foo",
-                "packages/foo/package.json",
-                "packages/baz/package.json",
-                "2.0.0-alpha",
+                ("packages/foo/package.json", "/version"),
+                ("packages/baz/package.json", "/dependencies/foo"),
+                ("2.0.0", "2.0.0"),
                 ["crates/foo/Cargo.toml", "crates/bar/Cargo.toml"],
             ),
         ];
-        for (package, own, dependent, entered_version, other) in cases {
+        for (package, own, dependent, (version, pin), other) in cases {
             let temp = init_workspace();
             let root = temp.path();
             write_manifest(&root.join("crates/foo"), "foo", "1.0.0");
@@ -570,29 +571,31 @@ mod tests {
                 .unwrap();
             }
             let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+            let field = |(path, pointer): (&str, &str)| {
+                let manifest: serde_json::Value = if path.ends_with(".toml") {
+                    serde_json::to_value(toml::from_str::<toml::Value>(&read(path)).unwrap())
+                        .unwrap()
+                } else {
+                    serde_json::from_str(&read(path)).unwrap()
+                };
+                manifest
+                    .pointer(pointer)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
             let other_before = other.map(read);
             let package = [package.to_string()];
 
             enter_prerelease(root, &package, "alpha").unwrap();
-            assert!(
-                read(own).contains(entered_version),
-                "{package:?}: {}",
-                read(own)
-            );
-            assert!(
-                read(dependent).contains(entered_version),
-                "{package:?}: {}",
-                read(dependent)
-            );
+            assert_eq!(field(own), format!("{version}-alpha"), "{package:?}");
+            assert_eq!(field(dependent), format!("{pin}-alpha"), "{package:?}");
             assert_eq!(other.map(read), other_before, "entering {package:?}");
 
             exit_prerelease(root, &package).unwrap();
-            assert!(!read(own).contains("alpha"), "{package:?}: {}", read(own));
-            assert!(
-                !read(dependent).contains("alpha"),
-                "{package:?}: {}",
-                read(dependent)
-            );
+            assert_eq!(field(own), version, "{package:?}");
+            assert_eq!(field(dependent), pin, "{package:?}");
             assert_eq!(other.map(read), other_before, "exiting {package:?}");
         }
     }
