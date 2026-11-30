@@ -1706,23 +1706,14 @@ pub(crate) fn preflight_lockfile_tools(
     Ok(())
 }
 
-/// Widened by name rather than by identifier: the root-manifest rewrite is keyed on bare
-/// names, so a shared name drags the other ecosystem's root manifest in.
 pub(crate) fn released_ecosystems(
     workspace: &Workspace,
     releases: &ReleasePlan,
 ) -> BTreeSet<PackageKind> {
-    let released_names: BTreeSet<&str> = releases
+    releases
         .iter()
         .filter_map(|(identifier, _, _)| workspace.find_by_identifier(identifier))
-        .map(|pkg| pkg.name.as_str())
-        .collect();
-
-    workspace
-        .members
-        .iter()
-        .filter(|member| released_names.contains(member.name.as_str()))
-        .map(|member| member.kind)
+        .map(|pkg| pkg.kind)
         .collect()
 }
 
@@ -2313,19 +2304,11 @@ fn apply_releases(
         .map(|(name, old, new)| (name.clone(), (old.clone(), new.clone())))
         .collect();
 
-    let mut new_version_by_name: BTreeMap<String, String> = BTreeMap::new();
-    for (identifier, _old, newv) in releases {
-        if let Some(info) = by_id.get(identifier) {
-            new_version_by_name.insert(info.name.clone(), newv.clone());
-        }
-    }
-
-    // Build per-ecosystem member name sets to avoid cross-ecosystem version leakage
-    let names_by_kind: BTreeMap<_, BTreeSet<&str>> =
-        ws.members.iter().fold(BTreeMap::new(), |mut acc, m| {
-            acc.entry(m.kind).or_default().insert(m.name.as_str());
-            acc
-        });
+    let new_version_by_id: BTreeMap<String, String> = releases_map
+        .iter()
+        .map(|(identifier, (_, new))| (identifier.clone(), new.clone()))
+        .collect();
+    let versions_by_kind = PackageAdapter::versions_by_kind(ws, &new_version_by_id);
 
     // Use unified function to detect all dependency explanations
     let dependency_explanations =
@@ -2349,18 +2332,11 @@ fn apply_releases(
         let manifest_path = adapter.manifest_path(&info.path);
         let text = fs::read_to_string(&manifest_path)?;
 
-        let ecosystem_names = names_by_kind.get(&info.kind);
-        let filtered_versions: BTreeMap<String, String> = new_version_by_name
-            .iter()
-            .filter(|(name, _)| ecosystem_names.is_some_and(|names| names.contains(name.as_str())))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
         let (updated, _dep_updates) = adapter.update_manifest_versions(
             &manifest_path,
             &text,
             Some(newv.as_str()),
-            &filtered_versions,
+            &versions_by_kind[&info.kind],
         )?;
         fs::write(&manifest_path, updated)?;
 
@@ -2376,11 +2352,7 @@ fn apply_releases(
         )?;
     }
 
-    let new_version_by_id: BTreeMap<String, String> = releases_map
-        .iter()
-        .map(|(identifier, (_, new))| (identifier.clone(), new.clone()))
-        .collect();
-    PackageAdapter::finalize_workspace_roots(ws, &new_version_by_name, &new_version_by_id)?;
+    PackageAdapter::finalize_workspace_roots(ws, &new_version_by_id)?;
 
     Ok(())
 }

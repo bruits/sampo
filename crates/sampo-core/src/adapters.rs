@@ -327,8 +327,26 @@ impl PackageAdapter {
         }
     }
 
+    /// Group the planned versions by ecosystem and key them by package name, so a package
+    /// never takes the version of a same-named package of another ecosystem.
+    pub(crate) fn versions_by_kind(
+        workspace: &Workspace,
+        new_version_by_id: &BTreeMap<String, String>,
+    ) -> BTreeMap<PackageKind, BTreeMap<String, String>> {
+        let mut versions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for pkg in &workspace.members {
+            if let Some(version) = new_version_by_id.get(pkg.canonical_identifier()) {
+                versions
+                    .entry(pkg.kind)
+                    .or_default()
+                    .insert(pkg.name.clone(), version.clone());
+            }
+        }
+        versions
+    }
+
     /// Finalize manifests that carry inherited versions after all member manifests have
-    /// been updated.
+    /// been updated. `new_version_by_id` is keyed by canonical package identifier.
     ///
     /// Cargo detects which members inherit their version, validates they resolve to the
     /// same version, and updates the workspace root manifest accordingly. Maven keeps the
@@ -337,40 +355,18 @@ impl PackageAdapter {
     /// reference, by identifier, so a same-named package of another ecosystem is left alone.
     pub fn finalize_workspace_roots(
         workspace: &Workspace,
-        new_version_by_name: &BTreeMap<String, String>,
         new_version_by_id: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let has_cargo = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::Cargo);
-
-        if has_cargo {
-            cargo::finalize_workspace_root(
-                &workspace.root,
-                &workspace.members,
-                new_version_by_name,
-            )?;
+        let versions = Self::versions_by_kind(workspace, new_version_by_id);
+        if let Some(cargo_versions) = versions.get(&PackageKind::Cargo) {
+            cargo::finalize_workspace_root(&workspace.root, &workspace.members, cargo_versions)?;
         }
-
-        let has_maven = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::Maven);
-
-        if has_maven {
-            maven::finalize_inherited_references(&workspace.members, new_version_by_name)?;
+        if let Some(maven_versions) = versions.get(&PackageKind::Maven) {
+            maven::finalize_inherited_references(&workspace.members, maven_versions)?;
         }
-
-        let has_rubygems = workspace
-            .members
-            .iter()
-            .any(|pkg| pkg.kind == PackageKind::RubyGems);
-
-        if has_rubygems {
+        if versions.contains_key(&PackageKind::RubyGems) {
             rubygems::finalize_version_files(&workspace.members, new_version_by_id)?;
         }
-
         Ok(())
     }
 

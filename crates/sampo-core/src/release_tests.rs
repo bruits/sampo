@@ -3363,6 +3363,54 @@ b.workspace = true
     }
 
     #[test]
+    fn same_name_packages_take_the_version_of_their_own_ecosystem() {
+        let mut ws = TestWorkspace::new();
+        ws.add_crate("core", "1.0.0")
+            .add_crate("app", "0.1.0")
+            .add_dependency("app", "core", "=1.0.0")
+            .add_changeset(&["cargo/core", "npm/core"], Bump::Minor, "feat: both");
+        fs::write(
+            ws.root.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n[workspace.dependencies]\n\
+             core={path=\"crates/core\",version=\"=1.0.0\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        for (name, manifest) in [
+            ("core", r#"{"name":"core","version":"2.0.0"}"#),
+            (
+                "web",
+                r#"{"name":"web","version":"0.1.0","dependencies":{"core":"2.0.0"}}"#,
+            ),
+        ] {
+            let dir = ws.root.join("packages").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), manifest).unwrap();
+        }
+
+        ws.run_release(false).unwrap();
+
+        ws.assert_crate_version("core", "1.1.0");
+        ws.assert_dependency_version("app", "core", "=1.1.0");
+        let root: toml::Value =
+            toml::from_str(&fs::read_to_string(ws.root.join("Cargo.toml")).unwrap()).unwrap();
+        assert_eq!(
+            root["workspace"]["dependencies"]["core"]["version"].as_str(),
+            Some("=1.1.0")
+        );
+        let read_npm = |name: &str| -> serde_json::Value {
+            let path = ws.root.join("packages").join(name).join("package.json");
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        assert_eq!(read_npm("core")["version"], "2.1.0");
+        assert_eq!(read_npm("web")["dependencies"]["core"], "2.1.0");
+    }
+
+    #[test]
     fn pypi_constraint_violation_in_fixed_group_blocks_release() {
         for requirement in ["pkg-b>=1.0,<2.0", "pkg-b>=1.0,<2"] {
             let temp = tempfile::tempdir().unwrap();
