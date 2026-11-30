@@ -274,6 +274,28 @@ mod tests {
                 String::new()
             }
         }
+
+        /// Every file of the workspace by path relative to its root.
+        fn file_contents(&self) -> BTreeMap<PathBuf, String> {
+            fn collect(
+                root: &std::path::Path,
+                dir: &std::path::Path,
+                files: &mut BTreeMap<PathBuf, String>,
+            ) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        collect(root, &path, files);
+                    } else {
+                        let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                        files.insert(relative, fs::read_to_string(&path).unwrap());
+                    }
+                }
+            }
+            let mut files = BTreeMap::new();
+            collect(&self.root, &self.root, &mut files);
+            files
+        }
     }
 
     #[test]
@@ -2288,6 +2310,69 @@ bar = { version = "1.0.0", path = "crates/bar" }
             }
             other => panic!("expected Release error, got {other:?}"),
         }
+    }
+
+    /// Crates `foo` and `bar` inherit `workspace.package.version`, and `bar` can depend on `foo`.
+    fn inheriting_workspace(bar_depends_on_foo: bool) -> TestWorkspace {
+        let mut ws = TestWorkspace::new();
+        ws.add_crate("foo", "1.0.0").add_crate("bar", "1.0.0");
+        fs::write(
+            ws.root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"1.0.0\"\n\
+             [workspace.dependencies]\nfoo = { version = \"1.0.0\", path = \"crates/foo\" }\n",
+        )
+        .unwrap();
+        for name in ["foo", "bar"] {
+            let dependency = if name == "bar" && bar_depends_on_foo {
+                "[dependencies]\nfoo = { workspace = true }\n"
+            } else {
+                ""
+            };
+            fs::write(
+                ws.crates[name].join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion.workspace = true\n{dependency}"),
+            )
+            .unwrap();
+        }
+        ws
+    }
+
+    #[test]
+    fn workspace_inherited_versions_conflict_is_refused_before_any_write() {
+        // Either two changesets or a dependency cascade can give the crates different versions.
+        for bar_depends_on_foo in [false, true] {
+            let ws = inheriting_workspace(bar_depends_on_foo);
+            ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
+            if !bar_depends_on_foo {
+                ws.add_changeset(&["bar"], Bump::Major, "Changed bar");
+            }
+            let files_before_release = ws.file_contents();
+
+            for dry_run in [false, true] {
+                let result = ws.run_release(dry_run);
+                assert_eq!(ws.file_contents(), files_before_release);
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("cargo/foo")
+                        && error.contains("cargo/bar")
+                        && error.contains("conflicting versions"),
+                    "{error}"
+                );
+            }
+        }
+
+        // One inheriting crate alone is fine: the shared version moves and the others follow.
+        let ws = inheriting_workspace(false);
+        ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
+        let output = ws.run_release(false).unwrap();
+        assert_eq!(released_versions(&output), [("cargo/foo", "1.1.0")]);
+        let root: toml::Value =
+            toml::from_str(&fs::read_to_string(ws.root.join("Cargo.toml")).unwrap()).unwrap();
+        assert_eq!(
+            root["workspace"]["package"]["version"].as_str(),
+            Some("1.1.0")
+        );
+        assert!(!ws.crates["bar"].join("CHANGELOG.md").exists());
     }
 
     #[test]
