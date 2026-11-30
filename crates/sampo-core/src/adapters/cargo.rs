@@ -852,6 +852,65 @@ pub fn has_workspace_version_inheritance(manifest_content: &str) -> Result<bool>
     Ok(has_workspace_flag(version_item))
 }
 
+/// Fail before any manifest is written when the plan gives crates that inherit
+/// `workspace.package.version` different versions.
+pub(super) fn validate_release_plan(
+    members: &[PackageInfo],
+    new_version_by_id: &BTreeMap<String, String>,
+) -> Result<()> {
+    let new_version_by_name: BTreeMap<String, String> = members
+        .iter()
+        .filter(|member| member.kind == PackageKind::Cargo)
+        .filter_map(|member| {
+            let version = new_version_by_id.get(&member.identifier)?;
+            Some((member.name.clone(), version.clone()))
+        })
+        .collect();
+    inherited_workspace_version(members, &new_version_by_name)?;
+    Ok(())
+}
+
+/// The version that the planned crates inheriting `workspace.package.version` take. It is an
+/// error when the plan gives them different versions.
+fn inherited_workspace_version(
+    members: &[PackageInfo],
+    new_version_by_name: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    let mut inherited: Option<(&PackageInfo, &String)> = None;
+
+    for member in members {
+        if member.kind != PackageKind::Cargo {
+            continue;
+        }
+
+        let Some(new_version) = new_version_by_name.get(&member.name) else {
+            continue;
+        };
+
+        let member_manifest = member.path.join(CARGO_MANIFEST);
+        let content = fs::read_to_string(&member_manifest)?;
+
+        if !has_workspace_version_inheritance(&content)? {
+            continue;
+        }
+
+        match inherited {
+            None => {
+                inherited = Some((member, new_version));
+            }
+            Some((first, first_version)) if first_version != new_version => {
+                return Err(SampoError::Release(format!(
+                    "'{}' and '{}' inherit workspace.package.version but would get conflicting versions {} and {}. Group them with packages.fixed, or give one an explicit version.",
+                    first.identifier, member.identifier, first_version, new_version
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+
+    Ok(inherited.map(|(_, version)| version.clone()))
+}
+
 /// Finalize the workspace root manifest after member manifests have been updated.
 ///
 /// Reads each Cargo member manifest to detect `version.workspace = true`, cross-references with
@@ -863,36 +922,7 @@ pub fn finalize_workspace_root(
     members: &[PackageInfo],
     new_version_by_name: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let mut workspace_version: Option<String> = None;
-
-    for member in members {
-        if member.kind != PackageKind::Cargo {
-            continue;
-        }
-
-        let member_manifest = member.path.join(CARGO_MANIFEST);
-        let content = fs::read_to_string(&member_manifest)?;
-
-        if !has_workspace_version_inheritance(&content)? {
-            continue;
-        }
-
-        if let Some(new_version) = new_version_by_name.get(&member.name) {
-            match &workspace_version {
-                None => {
-                    workspace_version = Some(new_version.clone());
-                }
-                Some(existing) if existing != new_version => {
-                    return Err(SampoError::Release(format!(
-                        "workspace-inherited packages resolved to conflicting versions: '{}' and '{}'",
-                        existing, new_version
-                    )));
-                }
-                Some(_) => {}
-            }
-        }
-    }
-
+    let workspace_version = inherited_workspace_version(members, new_version_by_name)?;
     let manifest_path = workspace_root.join(CARGO_MANIFEST);
     let input = fs::read_to_string(&manifest_path)?;
 

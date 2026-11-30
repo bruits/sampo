@@ -396,6 +396,15 @@ impl PackageAdapter {
         workspace: &Workspace,
         new_version_by_id: &BTreeMap<String, String>,
     ) -> Result<()> {
+        let has_cargo = workspace
+            .members
+            .iter()
+            .any(|pkg| pkg.kind == PackageKind::Cargo);
+
+        if has_cargo {
+            cargo::validate_release_plan(&workspace.members, new_version_by_id)?;
+        }
+
         let has_maven = workspace
             .members
             .iter()
