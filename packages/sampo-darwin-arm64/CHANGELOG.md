@@ -1,6 +1,6 @@
 # @bruits/sampo-darwin-arm64
 
-## 0.23.0 ... 0.25.0 — 2026-11-29
+## 0.23.0 ... 0.26.0 — 2026-11-30
 
 Version bump only, to follow other packages.
 
