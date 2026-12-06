@@ -383,8 +383,9 @@ fn determine_workspace(config: &Config) -> Result<PathBuf> {
 ///
 /// In `auto` mode we always run a dry `sampo release` first (`capture_release_plan`).
 /// If there are pending changesets we prepare/update the release PR (which runs a
-/// real `sampo release`). Otherwise we fall back to `post_merge_publish`, which
-/// reuses the same publish pipeline as the explicit `publish` mode. That pipeline
+/// real `sampo release`), unless the action itself is a dry run, which stops at the
+/// plan. Otherwise we fall back to `post_merge_publish`, which reuses the same publish
+/// pipeline as the explicit `publish` mode. That pipeline
 /// only publishes crates that still need it (via `sampo_core::run_publish`) and
 /// reports `published = true` only when a tag, release, or asset landed, so a
 /// plain commit without changesets will exit cleanly without pushing anything.
@@ -400,7 +401,12 @@ fn execute_operations(
     match config.mode {
         Mode::Auto => {
             let plan = sampo::capture_release_plan(workspace)?;
-            if plan.has_changes {
+            if plan.has_changes && config.dry_run {
+                println!(
+                    "Dry-run: detected {} pending release package(s); not preparing release PR.",
+                    plan.releases.len()
+                );
+            } else if plan.has_changes {
                 println!(
                     "Detected {} pending release package(s); preparing release PR.",
                     plan.releases.len()
@@ -430,7 +436,12 @@ fn execute_operations(
                 // Prerelease packages with preserved changesets need a stabilize PR even
                 // when there are no pending changesets in the regular changesets directory.
                 let prerelease_packages = collect_prerelease_packages(workspace)?;
-                if !prerelease_packages.is_empty() {
+                if !prerelease_packages.is_empty() && config.dry_run {
+                    println!(
+                        "Dry-run: no pending changesets but prerelease packages exist on branch '{}'; not preparing stabilize PR.",
+                        branch
+                    );
+                } else if !prerelease_packages.is_empty() {
                     println!(
                         "No pending changesets but prerelease packages exist on branch '{}'; checking for stabilize PR.",
                         branch

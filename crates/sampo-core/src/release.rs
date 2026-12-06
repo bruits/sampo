@@ -541,6 +541,8 @@ struct PlanState {
     used_paths: BTreeSet<PathBuf>,
     releases: ReleasePlan,
     released_packages: Vec<ReleasedPackage>,
+    /// Left to the caller to print, for the plan it keeps: one it drops would repeat them.
+    constraint_warnings: Vec<String>,
 }
 
 /// Possible outcomes when computing a release plan from a set of changesets
@@ -574,10 +576,8 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
     let preserved_changesets = load_changesets(&prerelease_dir, &config.changesets_tags)?;
     let preserved_targets = collect_preserved_targets(&preserved_changesets, &workspace)?;
 
-    let mut using_preserved = false;
-    let mut cached_plan_state: Option<PlanState> = None;
-
-    if current_changesets.is_empty() {
+    // The plan of the current changesets alone, which stands unless preserved ones ship too.
+    let current_plan = if current_changesets.is_empty() {
         if preserved_changesets.is_empty() {
             println!(
                 "No changesets found in {}",
@@ -600,7 +600,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
             });
         }
 
-        using_preserved = true;
+        None
     } else {
         match compute_plan_state(
             &current_changesets,
@@ -608,20 +608,18 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
             &config,
             &preserved_targets,
             false,
-            true,
         )? {
             PlanOutcome::Plan(plan) => {
                 let is_prerelease_preview = releases_include_prerelease(&plan.releases);
                 // Exited packages lose their pre-release marker in this release, so their
                 // preserved entries must ship with it.
-                if !preserved_changesets.is_empty()
+                let ships_preserved = !preserved_changesets.is_empty()
                     && (!is_prerelease_preview
-                        || !all_preserved_targets_in_prerelease(&preserved_changesets, &workspace)?)
-                {
-                    using_preserved = true;
-                } else {
-                    cached_plan_state = Some(plan);
-                }
+                        || !all_preserved_targets_in_prerelease(
+                            &preserved_changesets,
+                            &workspace,
+                        )?);
+                (!ships_preserved).then_some(plan)
             }
             PlanOutcome::NoApplicablePackages => {
                 if preserved_changesets.is_empty() {
@@ -631,7 +629,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-                using_preserved = true;
+                None
             }
             PlanOutcome::NoMatchingCrates => {
                 if preserved_changesets.is_empty() {
@@ -641,14 +639,14 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-                using_preserved = true;
+                None
             }
         }
-    }
+    };
 
     // Ahead of the preserved-changeset restore below, which is already a write.
     if !dry_run && any_lockfile_present(&workspace) {
-        let planned = match &cached_plan_state {
+        let planned = match &current_plan {
             Some(plan) => released_ecosystems(&workspace, &plan.releases),
             // No plan yet, and the real one needs the restore first.
             None => {
@@ -670,56 +668,32 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
     }
 
     let mut final_changesets;
-    let plan_state = if using_preserved {
-        if dry_run {
-            let filtered_preserved = filter_prerelease_entries(preserved_changesets, &workspace)?;
+    let plan_state = match current_plan {
+        Some(plan) => {
             final_changesets = current_changesets;
-            final_changesets.extend(filtered_preserved);
-        } else {
-            restore_stable_preserved_changesets(
-                &prerelease_dir,
-                &changesets_dir,
-                &workspace,
-                &config.changesets_tags,
-            )?;
-            final_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
+            plan
         }
+        None => {
+            if dry_run {
+                final_changesets = current_changesets;
+                final_changesets
+                    .extend(filter_prerelease_entries(preserved_changesets, &workspace)?);
+            } else {
+                restore_stable_preserved_changesets(
+                    &prerelease_dir,
+                    &changesets_dir,
+                    &workspace,
+                    &config.changesets_tags,
+                )?;
+                final_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
+            }
 
-        match compute_plan_state(
-            &final_changesets,
-            &workspace,
-            &config,
-            &preserved_targets,
-            false,
-            true,
-        )? {
-            PlanOutcome::Plan(plan) => plan,
-            PlanOutcome::NoApplicablePackages => {
-                println!("No applicable packages found in changesets.");
-                return Ok(ReleaseOutput {
-                    released_packages: vec![],
-                    dry_run,
-                });
-            }
-            PlanOutcome::NoMatchingCrates => {
-                println!("No matching workspace crates to release.");
-                return Ok(ReleaseOutput {
-                    released_packages: vec![],
-                    dry_run,
-                });
-            }
-        }
-    } else {
-        final_changesets = current_changesets;
-        match cached_plan_state {
-            Some(plan) => plan,
-            None => match compute_plan_state(
+            match compute_plan_state(
                 &final_changesets,
                 &workspace,
                 &config,
                 &preserved_targets,
                 false,
-                true,
             )? {
                 PlanOutcome::Plan(plan) => plan,
                 PlanOutcome::NoApplicablePackages => {
@@ -736,7 +710,7 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
                         dry_run,
                     });
                 }
-            },
+            }
         }
     };
 
@@ -745,8 +719,12 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     } = plan_state;
 
+    for warning in &constraint_warnings {
+        eprintln!("{}", warning);
+    }
     print_release_plan(&workspace, &releases);
 
     let is_prerelease_release = releases_include_prerelease(&releases);
@@ -855,7 +833,6 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         &config,
         &preserved_targets,
         true,
-        true,
     )? {
         PlanOutcome::Plan(plan) => plan,
         PlanOutcome::NoApplicablePackages => {
@@ -879,8 +856,12 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     } = plan_state;
 
+    for warning in &constraint_warnings {
+        eprintln!("{}", warning);
+    }
     print_release_plan(&workspace, &releases);
 
     if dry_run {
@@ -922,15 +903,12 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
     })
 }
 
-/// `report_warnings` is off for the preflight preview, whose plan the user never sees: its
-/// constraint warnings would reach them twice.
 fn compute_plan_state(
     changesets: &[ChangesetInfo],
     workspace: &Workspace,
     config: &Config,
     preserved_targets: &BTreeSet<String>,
     stabilize: bool,
-    report_warnings: bool,
 ) -> Result<PlanOutcome> {
     let (mut bump_by_pkg, messages_by_pkg, used_paths) =
         compute_initial_bumps(changesets, workspace, config)?;
@@ -999,11 +977,6 @@ fn compute_plan_state(
     // This checks that internal dependency version constraints will be satisfied
     // after the planned bumps. Returns error for fixed/linked packages, warnings otherwise.
     let constraint_warnings = validate_dependency_constraints(&releases, workspace, config)?;
-    if report_warnings {
-        for warning in &constraint_warnings {
-            eprintln!("{}", warning);
-        }
-    }
 
     // Fail before any manifest is written when structural version coupling cannot hold,
     // keeping releases atomic.
@@ -1036,6 +1009,7 @@ fn compute_plan_state(
         used_paths,
         releases,
         released_packages,
+        constraint_warnings,
     }))
 }
 
@@ -1732,14 +1706,7 @@ fn preview_released_ecosystems(
     preserved_targets: &BTreeSet<String>,
     stabilize: bool,
 ) -> Result<BTreeSet<PackageKind>> {
-    match compute_plan_state(
-        changesets,
-        workspace,
-        config,
-        preserved_targets,
-        stabilize,
-        false,
-    )? {
+    match compute_plan_state(changesets, workspace, config, preserved_targets, stabilize)? {
         PlanOutcome::Plan(plan) => Ok(released_ecosystems(workspace, &plan.releases)),
         PlanOutcome::NoApplicablePackages | PlanOutcome::NoMatchingCrates => Ok(BTreeSet::new()),
     }
@@ -1771,6 +1738,7 @@ fn compute_initial_bumps(
 
     for cs in changesets {
         let mut consumed_changeset = false;
+        let mut enriched: Option<String> = None;
         for (spec, bump, tag) in &cs.entries {
             let info = resolve_package_spec(ws, spec)?;
             if should_ignore_package(cfg, ws, info)? {
@@ -1791,25 +1759,24 @@ fn compute_initial_bumps(
                 })
                 .or_insert(*bump);
 
-            // Enrich message with commit info and acknowledgments
-            let commit_hash = get_commit_hash_for_path(&ws.root, &cs.path);
-            let enriched = if let Some(hash) = commit_hash {
-                enrich_changeset_message(
-                    &cs.message,
-                    &hash,
-                    &ws.root,
-                    repo_slug.as_deref(),
-                    github_token.as_deref(),
-                    cfg.changelog_show_commit_hash,
-                    cfg.changelog_show_acknowledgments
-                        .then_some(Acknowledgments {
-                            style: AcknowledgmentStyle::Mention,
-                            excluded: &cfg.changelog_exclude_acknowledgments,
-                        }),
-                )
-            } else {
-                cs.message.clone()
-            };
+            let message = enriched
+                .get_or_insert_with(|| match get_commit_hash_for_path(&ws.root, &cs.path) {
+                    Some(hash) => enrich_changeset_message(
+                        &cs.message,
+                        &hash,
+                        &ws.root,
+                        repo_slug.as_deref(),
+                        github_token.as_deref(),
+                        cfg.changelog_show_commit_hash,
+                        cfg.changelog_show_acknowledgments
+                            .then_some(Acknowledgments {
+                                style: AcknowledgmentStyle::Mention,
+                                excluded: &cfg.changelog_exclude_acknowledgments,
+                            }),
+                    ),
+                    None => cs.message.clone(),
+                })
+                .clone();
 
             // Determine changelog category based on tag presence
             let category = match tag {
@@ -1820,7 +1787,7 @@ fn compute_initial_bumps(
             messages_by_pkg
                 .entry(identifier)
                 .or_default()
-                .push((enriched, category));
+                .push((message, category));
         }
         if consumed_changeset {
             used_paths.insert(cs.path.clone());

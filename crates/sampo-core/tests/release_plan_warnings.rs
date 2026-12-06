@@ -35,7 +35,8 @@ fn write_npm_workspace(root: &Path) {
     .unwrap();
 }
 
-/// One `git remote` call per plan computation: that is what the log counts.
+/// Logs every `git` call: one `git remote` per plan computation, one `git log` per changeset
+/// whose commit is looked up.
 fn write_stubs(dir: &Path, log: &Path) {
     fs::create_dir_all(dir).unwrap();
     let git = dir.join("git");
@@ -43,7 +44,7 @@ fn write_stubs(dir: &Path, log: &Path) {
         &git,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"remote\" ]; then printf '%s\\n' \"$*\" >> '{}'; exit 1; fi\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
              exit 1\n",
             log.display()
         ),
@@ -62,21 +63,25 @@ fn write_stubs(dir: &Path, log: &Path) {
     fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn plans_computed(log: &Path) -> usize {
+fn git_calls(log: &Path, subcommand: &str) -> usize {
     fs::read_to_string(log)
-        .map(|s| s.lines().count())
+        .map(|s| s.lines().filter(|l| l.starts_with(subcommand)).count())
         .unwrap_or(0)
 }
 
-/// Re-runs this binary to capture the process stderr the warnings are written to.
-#[test]
-fn constraint_warning_is_printed_once() {
+fn plans_computed(log: &Path) -> usize {
+    git_calls(log, "remote")
+}
+
+/// Re-runs this binary on one scenario to capture the process stderr the warnings are
+/// written to.
+fn assert_warning_is_printed_once(scenario: &str) {
     if std::env::var("DUP_PLAN_PROBE_INNER").is_ok() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
     let out = std::process::Command::new(exe)
-        .args(["--exact", "warning_scenario", "--nocapture"])
+        .args(["--exact", scenario, "--nocapture"])
         .env("DUP_PLAN_PROBE_INNER", "1")
         .output()
         .unwrap();
@@ -86,6 +91,94 @@ fn constraint_warning_is_printed_once() {
     assert_eq!(
         warnings, 1,
         "the constraint warning must reach the user once, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn constraint_warning_is_printed_once() {
+    assert_warning_is_printed_once("warning_scenario");
+}
+
+#[test]
+fn constraint_warning_is_printed_once_when_the_first_plan_is_discarded() {
+    assert_warning_is_printed_once("discarded_plan_scenario");
+}
+
+#[test]
+fn discarded_plan_scenario() {
+    if std::env::var("DUP_PLAN_PROBE_INNER").is_err() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_npm_workspace(root);
+    fs::write(
+        root.join("packages/pkg-a/package.json"),
+        r#"{"name":"pkg-a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("packages/pkg-b")).unwrap();
+    fs::write(
+        root.join("packages/pkg-b/package.json"),
+        r#"{"name":"pkg-b","version":"1.0.0","dependencies":{"pkg-a":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".sampo/changesets/c.md"),
+        "---\nnpm/pkg-a: major\n---\n\nfeat: a breaking change\n",
+    )
+    .unwrap();
+    // A preserved changeset of a stable package ships with the release, so the plan of the
+    // current changesets alone is computed, then dropped for the plan of both.
+    fs::create_dir_all(root.join(".sampo/prerelease")).unwrap();
+    fs::write(
+        root.join(".sampo/prerelease/p.md"),
+        "---\nnpm/pkg-b: patch\n---\n\nfix: a preserved change\n",
+    )
+    .unwrap();
+
+    let bin = root.join("bin");
+    let log = root.join("git-calls.log");
+    write_stubs(&bin, &log);
+    let _guard = common::use_only(&bin);
+
+    sampo_core::run_release(root, true).expect("release dry run must succeed");
+    assert_eq!(
+        plans_computed(&log),
+        2,
+        "expected a dropped plan and a kept one; otherwise the paired warning count proves \
+         nothing and this scenario needs rebuilding"
+    );
+}
+
+#[test]
+fn a_changeset_naming_several_packages_is_looked_up_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_npm_workspace(root);
+    fs::create_dir_all(root.join("packages/pkg-b")).unwrap();
+    fs::write(
+        root.join("packages/pkg-b/package.json"),
+        r#"{"name":"pkg-b","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".sampo/changesets/c.md"),
+        "---\nnpm/pkg-a: patch\nnpm/pkg-b: patch\n---\n\nfix: a change\n",
+    )
+    .unwrap();
+
+    let bin = root.join("bin");
+    let log = root.join("git-calls.log");
+    write_stubs(&bin, &log);
+    let _guard = common::use_only(&bin);
+
+    sampo_core::run_release(root, true).expect("release dry run must succeed");
+
+    assert_eq!(
+        git_calls(&log, "log"),
+        1,
+        "the commit that added a changeset does not depend on the package it names"
     );
 }
 
@@ -118,7 +211,7 @@ fn warning_scenario() {
     .unwrap();
 
     let bin = root.join("bin");
-    let log = root.join("git-remote-calls.log");
+    let log = root.join("git-calls.log");
     write_stubs(&bin, &log);
     let _guard = common::use_only(&bin);
 
@@ -145,7 +238,7 @@ fn no_lockfile_means_no_preview_even_with_a_restore_pending() {
     .unwrap();
 
     let bin = root.join("bin");
-    let log = root.join("git-remote-calls.log");
+    let log = root.join("git-calls.log");
     write_stubs(&bin, &log);
     let _guard = common::use_only(&bin);
 
@@ -165,7 +258,7 @@ fn plan_is_computed_once_when_nothing_is_restored() {
     write_npm_workspace(root);
 
     let bin = root.join("bin");
-    let log = root.join("git-remote-calls.log");
+    let log = root.join("git-calls.log");
     write_stubs(&bin, &log);
     let _guard = common::use_only(&bin);
 
@@ -185,7 +278,7 @@ fn stabilize_dry_run_computes_the_plan_once() {
     write_npm_workspace(root);
 
     let bin = root.join("bin");
-    let log = root.join("git-remote-calls.log");
+    let log = root.join("git-calls.log");
     write_stubs(&bin, &log);
     let _guard = common::use_only(&bin);
 

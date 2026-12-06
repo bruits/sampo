@@ -225,67 +225,11 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let fixed_dependencies = value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("fixed"))
-            .and_then(|v| v.as_array())
-            .map(|outer_arr| -> Result<Vec<Vec<String>>, String> {
-                // Check if all elements are arrays (groups format)
-                let all_arrays = outer_arr.iter().all(|item| item.is_array());
-                let any_arrays = outer_arr.iter().any(|item| item.is_array());
+        let packages_table = value.get("packages").and_then(|v| v.as_table());
 
-                if !all_arrays {
-                    if any_arrays {
-                        // Mixed format
-                        let non_array = outer_arr.iter().find(|item| !item.is_array()).unwrap();
-                        return Err(format!(
-                            "packages.fixed must be an array of arrays, found mixed format with: {}. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]",
-                            non_array
-                        ));
-                    } else {
-                        // All strings (flat format)
-                        return Err(
-                            "packages.fixed must be an array of arrays. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]".to_string()
-                        );
-                    }
-                }
+        let fixed_dependencies = parse_groups(packages_table, "fixed")?;
 
-                let groups: Vec<Vec<String>> = outer_arr.iter()
-                    .filter_map(|inner| inner.as_array())
-                    .map(|inner_arr| {
-                        inner_arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .collect()
-                    })
-                    .collect();
-
-                // Check for overlapping groups
-                let mut seen_packages = FxHashSet::default();
-                for group in &groups {
-                    for package in group {
-                        if seen_packages.contains(package) {
-                            return Err(format!(
-                                "Package '{}' appears in multiple fixed dependency groups. Each package can only belong to one group.",
-                                package
-                            ));
-                        }
-                        seen_packages.insert(package.clone());
-                    }
-                }
-
-                Ok(groups)
-            })
-            .transpose()
-            .map_err(SampoError::Config)?
-            .unwrap_or_default();
-
-        let bump_dependents = match value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("bump_dependents"))
-        {
+        let bump_dependents = match packages_table.and_then(|t| t.get("bump_dependents")) {
             Some(value) => match value.as_str() {
                 Some("always") => BumpDependents::Always,
                 Some("out-of-range") => BumpDependents::OutOfRange,
@@ -298,16 +242,12 @@ impl Config {
             None => BumpDependents::default(),
         };
 
-        let ignore_unpublished = value
-            .get("packages")
-            .and_then(|v| v.as_table())
+        let ignore_unpublished = packages_table
             .and_then(|t| t.get("ignore_unpublished"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let ignore = value
-            .get("packages")
-            .and_then(|v| v.as_table())
+        let ignore = packages_table
             .and_then(|t| t.get("ignore"))
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -318,61 +258,7 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let linked_dependencies = value
-            .get("packages")
-            .and_then(|v| v.as_table())
-            .and_then(|t| t.get("linked"))
-            .and_then(|v| v.as_array())
-            .map(|outer_arr| -> Result<Vec<Vec<String>>, String> {
-                // Check if all elements are arrays (groups format)
-                let all_arrays = outer_arr.iter().all(|item| item.is_array());
-                let any_arrays = outer_arr.iter().any(|item| item.is_array());
-
-                if !all_arrays {
-                    if any_arrays {
-                        // Mixed format
-                        let non_array = outer_arr.iter().find(|item| !item.is_array()).unwrap();
-                        return Err(format!(
-                            "packages.linked must be an array of arrays, found mixed format with: {}. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]",
-                            non_array
-                        ));
-                    } else {
-                        // All strings (flat format)
-                        return Err(
-                            "packages.linked must be an array of arrays. Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]".to_string()
-                        );
-                    }
-                }
-
-                let groups: Vec<Vec<String>> = outer_arr.iter()
-                    .filter_map(|inner| inner.as_array())
-                    .map(|inner_arr| {
-                        inner_arr.iter()
-                            .filter_map(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .collect()
-                    })
-                    .collect();
-
-                // Check for overlapping groups within linked_dependencies
-                let mut seen_packages = FxHashSet::default();
-                for group in &groups {
-                    for package in group {
-                        if seen_packages.contains(package) {
-                            return Err(format!(
-                                "Package '{}' appears in multiple linked dependency groups. Each package can only belong to one group.",
-                                package
-                            ));
-                        }
-                        seen_packages.insert(package.clone());
-                    }
-                }
-
-                Ok(groups)
-            })
-            .transpose()
-            .map_err(SampoError::Config)?
-            .unwrap_or_default();
+        let linked_dependencies = parse_groups(packages_table, "linked")?;
 
         // Check for overlapping packages between fixed and linked dependencies
         let mut all_fixed_packages = FxHashSet::default();
@@ -449,10 +335,7 @@ impl Config {
         )?;
 
         let npm_stage = PackageSelection::parse(
-            value
-                .get("packages")
-                .and_then(|v| v.as_table())
-                .and_then(|t| t.get("npm_stage")),
+            packages_table.and_then(|t| t.get("npm_stage")),
             "packages.npm_stage",
             PackageSelection::Never,
         )?;
@@ -547,6 +430,49 @@ impl Config {
 
         None
     }
+}
+
+/// Parses `packages.<key>`, a list of package groups where a package sits in at most one.
+fn parse_groups(packages: Option<&toml::Table>, key: &str) -> Result<Vec<Vec<String>>, SampoError> {
+    const HINT: &str = "Use [[\"a\", \"b\"]] instead of [\"a\", \"b\"]";
+
+    let Some(outer) = packages.and_then(|t| t.get(key)).and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+
+    if let Some(non_array) = outer.iter().find(|item| !item.is_array()) {
+        let message = if outer.iter().any(|item| item.is_array()) {
+            format!(
+                "packages.{key} must be an array of arrays, found mixed format with: {non_array}. {HINT}"
+            )
+        } else {
+            format!("packages.{key} must be an array of arrays. {HINT}")
+        };
+        return Err(SampoError::Config(message));
+    }
+
+    let groups: Vec<Vec<String>> = outer
+        .iter()
+        .filter_map(|inner| inner.as_array())
+        .map(|inner| {
+            inner
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .collect();
+
+    let mut seen = FxHashSet::default();
+    for package in groups.iter().flatten() {
+        if !seen.insert(package) {
+            return Err(SampoError::Config(format!(
+                "Package '{package}' appears in multiple {key} dependency groups. Each package can only belong to one group."
+            )));
+        }
+    }
+
+    Ok(groups)
 }
 
 #[cfg(test)]
