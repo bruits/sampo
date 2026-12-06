@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "sampo"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "sampo-core"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cargo_metadata",
  "changesets",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "sampo-github-action"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "glob",
  "reqwest",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "sampo-github-bot"
-version = "0.4.17"
+version = "0.4.18"
 dependencies = [
  "axum",
  "hmac",

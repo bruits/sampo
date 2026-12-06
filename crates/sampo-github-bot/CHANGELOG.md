@@ -1,5 +1,11 @@
 # sampo-github-bot
 
+## 0.4.18 — 2026-12-06
+
+### Patch changes
+
+- [7c27fed](https://github.com/bruits/sampo/commit/7c27fedabab996e945ab06d5e4c735b3898a9e5f) Fixed the GitHub bot trying to dismiss a review it did not write, when a pull request's author forged the bot's review state in a changeset or a comment. — Thanks @goulvenclech!
+
 ## 0.4.15 ... 0.4.17 — 2026-11-29
 
 Version bump only, to follow other packages.
