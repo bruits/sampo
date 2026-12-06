@@ -237,6 +237,16 @@ pub fn create_fixed_dependency_policy_entry(bump: Bump) -> (String, Bump) {
     )
 }
 
+/// Create a changelog entry for linked dependency group policy
+///
+/// Returns a tuple of (message, bump_type) suitable for adding to changelog messages
+pub fn create_linked_dependency_policy_entry(bump: Bump) -> (String, Bump) {
+    (
+        "Bumped due to linked dependency group policy".to_string(),
+        bump,
+    )
+}
+
 /// Create a changelog entry for a package an ecosystem couples structurally
 ///
 /// Distinct from the fixed-group entry: this coupling is derived from the manifests, so
@@ -255,19 +265,10 @@ pub fn create_structural_version_coupling_entry(bump: Bump) -> (String, Bump) {
 /// This helper function determines the semantic version bump type based on
 /// the difference between old and new version strings.
 pub fn infer_bump_from_versions(old_ver: &str, new_ver: &str) -> Bump {
-    let old_parts: Vec<u32> = old_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-    let new_parts: Vec<u32> = new_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-
-    if old_parts.len() >= 3 && new_parts.len() >= 3 {
-        if new_parts[0] > old_parts[0] {
-            Bump::Major
-        } else if new_parts[1] > old_parts[1] {
-            Bump::Minor
-        } else {
-            Bump::Patch
-        }
-    } else {
-        Bump::Patch
+    match (parse_version_string(old_ver), parse_version_string(new_ver)) {
+        (Ok(old), Ok(new)) if new.major > old.major => Bump::Major,
+        (Ok(old), Ok(new)) if new.minor > old.minor => Bump::Minor,
+        _ => Bump::Patch,
     }
 }
 
@@ -277,8 +278,11 @@ pub fn infer_bump_from_versions(old_ver: &str, new_ver: &str) -> Bump {
 /// dependency-related changelog entries. It identifies:
 /// - Packages bumped due to internal dependency updates ("Updated dependencies: ...")
 /// - Packages bumped due to fixed dependency group policy ("Bumped due to fixed dependency group policy")
+/// - Packages a `fixed`, `linked`, or structural group released above the level their own
+///   changesets ask for, so the changelog explains the higher version
 ///
-/// Returns no explanations when `changelog.automatic_entries` is `"collapse"`.
+/// When `changelog.automatic_entries` is `"collapse"`, only that last explanation remains,
+/// for packages with changesets of their own: the others collapse to a bump-only section.
 ///
 /// # Arguments
 /// * `changesets` - The changesets being processed
@@ -295,49 +299,52 @@ pub fn detect_all_dependency_explanations(
     releases: &BTreeMap<String, (String, String)>,
 ) -> Result<BTreeMap<String, Vec<(String, ChangelogCategory)>>> {
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
-    if config.changelog_automatic_entries == AutomaticEntries::Collapse {
-        return Ok(messages_by_pkg);
-    }
+    let collapse = config.changelog_automatic_entries == AutomaticEntries::Collapse;
+    let own_bumps = changeset_bumps(changesets, workspace)?;
     let include_kind = workspace.has_multiple_package_kinds();
 
-    // 1. Detect packages bumped due to fixed dependency group policy
+    // 1. Detect packages released only by a fixed or structural group
     let bumped_packages: BTreeSet<String> = releases.keys().cloned().collect();
-    let policy_packages =
-        detect_fixed_dependency_policy_packages(changesets, workspace, config, &bumped_packages)?;
+    let policy_packages = if collapse {
+        BTreeMap::new()
+    } else {
+        detect_fixed_dependency_policy_packages(changesets, workspace, config, &bumped_packages)?
+    };
 
-    // A package pulled in only by structural coupling never opted into a `fixed` group,
-    // so it gets its own wording. Declared membership wins when a package is in both.
-    let declared: BTreeSet<String> =
-        resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?
-            .into_iter()
-            .flatten()
-            .collect();
-    let structural: BTreeSet<String> = PackageAdapter::implicit_fixed_groups(workspace)
-        .into_iter()
-        .flatten()
-        .filter(|id| !declared.contains(id))
-        .collect();
-
-    for (pkg_name, policy_bump) in policy_packages {
-        // For accurate bump detection, infer from actual version changes
-        let actual_bump = if let Some((old_ver, new_ver)) = releases.get(&pkg_name) {
-            infer_bump_from_versions(old_ver, new_ver)
-        } else {
-            policy_bump
-        };
-
-        let (msg, bump_type) = if structural.contains(&pkg_name) {
-            create_structural_version_coupling_entry(actual_bump)
-        } else {
-            create_fixed_dependency_policy_entry(actual_bump)
-        };
-        messages_by_pkg
-            .entry(pkg_name)
-            .or_default()
-            .push((msg, ChangelogCategory::Bump(bump_type)));
+    let mut groups: Vec<(GroupPolicy, Vec<String>)> = Vec::new();
+    for group in resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")? {
+        groups.push((GroupPolicy::Fixed, group));
+    }
+    for group in resolve_config_groups(workspace, &config.linked_dependencies, "packages.linked")? {
+        groups.push((GroupPolicy::Linked, group));
+    }
+    for group in PackageAdapter::implicit_fixed_groups(workspace) {
+        groups.push((GroupPolicy::Structural, group));
     }
 
-    // 2. Detect packages bumped due to internal dependency updates
+    // 2. Explain the packages a group released, or raised above their own changesets
+    for (pkg_name, (old_ver, new_ver)) in releases {
+        let own_bump = own_bumps.get(pkg_name).copied();
+        let actual_bump = infer_bump_from_versions(old_ver, new_ver);
+        let raised =
+            actual_bump > own_bump.unwrap_or(Bump::Patch) && !(collapse && own_bump.is_none());
+        if !raised && !policy_packages.contains_key(pkg_name) {
+            continue;
+        }
+        if let Some((msg, bump_type)) =
+            group_raise_entry(pkg_name, actual_bump, &own_bumps, &groups)
+        {
+            messages_by_pkg
+                .entry(pkg_name.clone())
+                .or_default()
+                .push((msg, ChangelogCategory::Bump(bump_type)));
+        }
+    }
+    if collapse {
+        return Ok(messages_by_pkg);
+    }
+
+    // 3. Detect packages bumped due to internal dependency updates
     // Note: Even packages with explicit changesets can have dependency updates
 
     // Build new version lookup from releases
@@ -396,6 +403,59 @@ pub fn detect_all_dependency_explanations(
     Ok(messages_by_pkg)
 }
 
+/// In the order a package's groups are tried: declared before structural.
+enum GroupPolicy {
+    Fixed,
+    Linked,
+    Structural,
+}
+
+/// The entry explaining why a group released `pkg_name` at `bump`. The group holding a
+/// member whose own changesets reach that level caused it; with none, the level came
+/// through overlapping groups, and the first group listing the package is named.
+fn group_raise_entry(
+    pkg_name: &str,
+    bump: Bump,
+    own_bumps: &BTreeMap<String, Bump>,
+    groups: &[(GroupPolicy, Vec<String>)],
+) -> Option<(String, Bump)> {
+    // A linked group only raises released members, so it never causes a patch.
+    let mut containing = groups.iter().filter(|(policy, group)| {
+        !(matches!(policy, GroupPolicy::Linked) && bump == Bump::Patch)
+            && group.iter().any(|member| member == pkg_name)
+    });
+    let (policy, _) = containing
+        .clone()
+        .find(|(_, group)| {
+            group.iter().any(|member| {
+                member != pkg_name && own_bumps.get(member).is_some_and(|own| *own >= bump)
+            })
+        })
+        .or_else(|| containing.next())?;
+    Some(match policy {
+        GroupPolicy::Fixed => create_fixed_dependency_policy_entry(bump),
+        GroupPolicy::Linked => create_linked_dependency_policy_entry(bump),
+        GroupPolicy::Structural => create_structural_version_coupling_entry(bump),
+    })
+}
+
+fn changeset_bumps(
+    changesets: &[ChangesetInfo],
+    workspace: &Workspace,
+) -> Result<BTreeMap<String, Bump>> {
+    let mut bumps: BTreeMap<String, Bump> = BTreeMap::new();
+    for cs in changesets {
+        for (spec, bump, _) in &cs.entries {
+            let info = resolve_package_spec(workspace, spec)?;
+            let entry = bumps
+                .entry(info.canonical_identifier().to_string())
+                .or_insert(*bump);
+            *entry = (*entry).max(*bump);
+        }
+    }
+    Ok(bumps)
+}
+
 /// Detect packages that need fixed dependency group policy messages
 ///
 /// This function identifies packages that were bumped solely due to fixed dependency
@@ -407,14 +467,8 @@ pub fn detect_fixed_dependency_policy_packages(
     config: &Config,
     bumped_packages: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Bump>> {
-    // Build set of packages with direct changesets
-    let mut packages_with_changesets: BTreeSet<String> = BTreeSet::new();
-    for cs in changesets {
-        for (spec, _, _) in &cs.entries {
-            let info = resolve_package_spec(workspace, spec)?;
-            packages_with_changesets.insert(info.canonical_identifier().to_string());
-        }
-    }
+    let own_bumps = changeset_bumps(changesets, workspace)?;
+    let packages_with_changesets: BTreeSet<String> = own_bumps.keys().cloned().collect();
 
     let resolved_groups = enforced_fixed_groups(workspace, config)?;
 
@@ -496,24 +550,7 @@ pub fn detect_fixed_dependency_policy_packages(
             // Find the highest bump level in the group to determine the policy bump
             let group_bump = group
                 .iter()
-                .filter_map(|member_id| {
-                    if !packages_with_changesets.contains(member_id) {
-                        return None;
-                    }
-                    changesets
-                        .iter()
-                        .filter_map(|cs| {
-                            cs.entries.iter().find_map(|(spec, bump, _)| {
-                                let info = resolve_package_spec(workspace, spec).ok()?;
-                                if info.canonical_identifier() == member_id.as_str() {
-                                    Some(*bump)
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .max()
-                })
+                .filter_map(|member_id| own_bumps.get(member_id).copied())
                 .max()
                 .unwrap_or(Bump::Patch);
 
@@ -1908,27 +1945,10 @@ fn apply_dependency_cascade(
                     continue;
                 }
 
-                // Determine bump level for this dependent
-                let dependent_bump = if find_fixed_group(dep_name).is_some() {
-                    // Fixed dependencies: same bump level as the dependency
-                    changed_bump
-                } else {
-                    // Normal dependencies: at least patch
-                    Bump::Patch
-                };
-
-                let entry = bump_by_pkg
-                    .entry(dep_name.clone())
-                    .or_insert(dependent_bump);
-                // If already present, keep the higher bump
-                let raised = *entry < dependent_bump;
-                if raised {
-                    *entry = dependent_bump;
-                }
-                // Re-queue on a raise, not only on first sight: a package popped before
-                // its bump grew would otherwise never carry the higher level onward.
-                let first_sight = seen.insert(dep_name.clone());
-                if raised || first_sight {
+                // A dependent gets a patch, in a group or not: groups share the levels
+                // their own members reach, never the level of a package outside them.
+                bump_by_pkg.entry(dep_name.clone()).or_insert(Bump::Patch);
+                if seen.insert(dep_name.clone()) {
                     queue.push(dep_name.clone());
                 }
             }

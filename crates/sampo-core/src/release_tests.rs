@@ -1688,6 +1688,120 @@ tempfile = "3.0"
     }
 
     #[test]
+    fn fixed_group_dependent_of_an_outside_package_gets_a_patch() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("core", "1.0.0");
+        workspace.add_crate("cli", "1.0.0");
+        workspace.add_crate("other", "1.0.0");
+        workspace.add_dependency("cli", "core", "1.0.0");
+        workspace.set_config("[packages]\nfixed = [[\"cargo/cli\", \"cargo/other\"]]\n");
+        workspace.add_changeset(&["core"], Bump::Minor, "feat: core");
+        workspace.add_changeset(&["cli"], Bump::Patch, "fix: cli");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        workspace.assert_crate_version("core", "1.1.0");
+        workspace.assert_crate_version("cli", "1.0.1");
+        workspace.assert_crate_version("other", "1.0.1");
+        assert!(!workspace.read_changelog("cli").contains("group policy"));
+    }
+
+    #[test]
+    fn overlapping_fixed_groups_release_as_one() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("a", "1.0.0");
+        workspace.add_crate("b", "1.0.0");
+        workspace.add_crate("c", "1.0.0");
+        workspace.set_config(
+            "[packages]\nfixed = [[\"cargo/a\", \"cargo/b\"], [\"cargo/b\", \"cargo/c\"]]\n",
+        );
+        workspace.add_changeset(&["a"], Bump::Minor, "feat: a");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        for name in ["a", "b", "c"] {
+            workspace.assert_crate_version(name, "1.1.0");
+        }
+    }
+
+    #[test]
+    fn overlapping_linked_groups_couple_through_a_released_member() {
+        for (b_released, c_version) in [(true, "1.1.0"), (false, "1.0.1")] {
+            let mut workspace = TestWorkspace::new();
+            workspace.add_crate("a", "1.0.0");
+            workspace.add_crate("b", "1.0.0");
+            workspace.add_crate("c", "1.0.0");
+            workspace.set_config(
+                "[packages]\nlinked = [[\"cargo/a\", \"cargo/b\"], [\"cargo/b\", \"cargo/c\"]]\n",
+            );
+            workspace.add_changeset(&["a"], Bump::Minor, "feat: a");
+            workspace.add_changeset(&["c"], Bump::Patch, "fix: c");
+            if b_released {
+                workspace.add_changeset(&["b"], Bump::Patch, "fix: b");
+            }
+
+            workspace
+                .run_release(false)
+                .expect("release should succeed");
+
+            workspace.assert_crate_version("a", "1.1.0");
+            workspace.assert_crate_version("c", c_version);
+        }
+    }
+
+    #[test]
+    fn group_raise_is_explained_in_both_changelog_modes() {
+        // `cli` asks for a patch, its linked group raises it to `core`'s minor, and its
+        // fixed group carries that to `shim`.
+        for collapse in [false, true] {
+            let mut workspace = TestWorkspace::new();
+            workspace.add_crate("core", "1.0.0");
+            workspace.add_crate("cli", "1.0.0");
+            workspace.add_crate("shim", "1.0.0");
+            workspace.add_dependency("cli", "core", "1.0.0");
+            let changelog = if collapse {
+                "[changelog]\nautomatic_entries = \"collapse\"\n"
+            } else {
+                ""
+            };
+            workspace.set_config(&format!(
+                "{changelog}[packages]\nfixed = [[\"cargo/cli\", \"cargo/shim\"]]\nlinked = [[\"cargo/cli\", \"cargo/core\"]]\n"
+            ));
+            workspace.add_changeset(&["core"], Bump::Minor, "feat: core");
+            workspace.add_changeset(&["cli"], Bump::Patch, "fix: cli");
+
+            workspace
+                .run_release(false)
+                .expect("release should succeed");
+
+            for name in ["core", "cli", "shim"] {
+                workspace.assert_crate_version(name, "1.1.0");
+            }
+            let cli = workspace.read_changelog("cli");
+            assert!(
+                cli.contains("### Minor changes\n\n- Bumped due to linked dependency group policy"),
+                "collapse={collapse}: {cli}"
+            );
+            assert!(cli.contains("### Patch changes\n\n- fix: cli"), "{cli}");
+            let shim = workspace.read_changelog("shim");
+            if collapse {
+                assert!(shim.contains("Version bump only"), "{shim}");
+            } else {
+                assert!(
+                    shim.contains(
+                        "### Minor changes\n\n- Bumped due to fixed dependency group policy"
+                    ),
+                    "{shim}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn collapsed_automatic_entries_share_one_section_per_run_of_bumps() {
         const BUMP_ONLY: &str = "Version bump only, to follow other packages.";
         let mut workspace = TestWorkspace::new();
@@ -2070,7 +2184,19 @@ tempfile = "3.0"
         assert_eq!(infer_bump_from_versions("1.0.0", "1.0.1"), Bump::Patch);
 
         // Edge cases
-        assert_eq!(infer_bump_from_versions("0.1", "0.2"), Bump::Patch);
+        assert_eq!(infer_bump_from_versions("0.1", "0.2"), Bump::Minor);
+        assert_eq!(
+            infer_bump_from_versions("1.0.0-alpha", "2.0.0-alpha"),
+            Bump::Major
+        );
+        assert_eq!(
+            infer_bump_from_versions("1.1.0-alpha.1", "2.0.0-alpha"),
+            Bump::Major
+        );
+        assert_eq!(
+            infer_bump_from_versions("1.0.0-alpha.1", "1.0.0-alpha.2"),
+            Bump::Patch
+        );
         assert_eq!(infer_bump_from_versions("invalid", "1.0.0"), Bump::Patch);
     }
 
@@ -2127,11 +2253,12 @@ tempfile = "3.0"
             path: PathBuf::from("/test/.sampo/changesets/test.md"),
         }];
 
-        // Simulate releases: pkg-a and pkg-c get fixed bump, pkg-b gets direct bump
+        // Simulate releases: pkg-a gets a cascade patch its fixed group shares with pkg-c,
+        // pkg-b gets its direct bump
         let mut releases = BTreeMap::new();
         releases.insert(
             "cargo/pkg-a".to_string(),
-            ("1.0.0".to_string(), "1.1.0".to_string()),
+            ("1.0.0".to_string(), "1.0.1".to_string()),
         );
         releases.insert(
             "cargo/pkg-b".to_string(),
@@ -2139,7 +2266,7 @@ tempfile = "3.0"
         );
         releases.insert(
             "cargo/pkg-c".to_string(),
-            ("1.0.0".to_string(), "1.1.0".to_string()),
+            ("1.0.0".to_string(), "1.0.1".to_string()),
         );
 
         let explanations =
@@ -2162,7 +2289,7 @@ tempfile = "3.0"
             pkg_c_messages[0].0,
             "Bumped due to fixed dependency group policy"
         );
-        assert_eq!(pkg_c_messages[0].1, ChangelogCategory::Bump(Bump::Minor)); // Inferred from version change
+        assert_eq!(pkg_c_messages[0].1, ChangelogCategory::Bump(Bump::Patch));
 
         // pkg-b should have no messages (explicit changeset)
         assert!(!explanations.contains_key("cargo/pkg-b"));
@@ -3903,61 +4030,48 @@ end
     }
 
     #[test]
-    fn a_raised_bump_reaches_structural_partners_whatever_the_module_order() {
+    fn a_dependency_major_leaves_structural_partners_at_patch() {
         // The inheriting module takes its version from the parent and depends on a
-        // sibling, so the sibling's major reaches the parent through it. Whether it
-        // does must not depend on how the artifactIds sort — hence both orderings.
-        for (dependency, inheritor) in [("aaa", "zzz"), ("zdep", "achild")] {
-            pin_main_branch();
-            let temp_dir = tempfile::tempdir().unwrap();
-            let root = temp_dir.path();
-            fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
+        // sibling.
+        pin_main_branch();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
 
-            fs::write(
-                root.join("pom.xml"),
-                format!(
-                    "<project>\n  <groupId>com.example</groupId>\n  <artifactId>parent</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>{dependency}</module>\n    <module>{inheritor}</module>\n  </modules>\n</project>\n"
-                ),
-            )
-            .unwrap();
-            fs::create_dir_all(root.join(dependency)).unwrap();
-            fs::write(
-                root.join(dependency).join("pom.xml"),
-                format!(
-                    "<project>\n  <groupId>com.example</groupId>\n  <artifactId>{dependency}</artifactId>\n  <version>1.0.0</version>\n</project>\n"
-                ),
-            )
-            .unwrap();
-            fs::create_dir_all(root.join(inheritor)).unwrap();
-            fs::write(
-                root.join(inheritor).join("pom.xml"),
-                format!(
-                    "<project>\n  <parent>\n    <groupId>com.example</groupId>\n    <artifactId>parent</artifactId>\n    <version>1.0.0</version>\n  </parent>\n  <artifactId>{inheritor}</artifactId>\n  <dependencies>\n    <dependency>\n      <groupId>com.example</groupId>\n      <artifactId>{dependency}</artifactId>\n      <version>1.0.0</version>\n    </dependency>\n  </dependencies>\n</project>\n"
-                ),
-            )
-            .unwrap();
+        fs::write(
+            root.join("pom.xml"),
+            "<project>\n  <groupId>com.example</groupId>\n  <artifactId>parent</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>dependency</module>\n    <module>inheritor</module>\n  </modules>\n</project>\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("dependency")).unwrap();
+        fs::write(
+            root.join("dependency/pom.xml"),
+            "<project>\n  <groupId>com.example</groupId>\n  <artifactId>dependency</artifactId>\n  <version>1.0.0</version>\n</project>\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("inheritor")).unwrap();
+        fs::write(
+            root.join("inheritor/pom.xml"),
+            "<project>\n  <parent>\n    <groupId>com.example</groupId>\n    <artifactId>parent</artifactId>\n    <version>1.0.0</version>\n  </parent>\n  <artifactId>inheritor</artifactId>\n  <dependencies>\n    <dependency>\n      <groupId>com.example</groupId>\n      <artifactId>dependency</artifactId>\n      <version>1.0.0</version>\n    </dependency>\n  </dependencies>\n</project>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".sampo/changesets/a.md"),
+            "---\nmaven/com.example/dependency: major\n---\n\nfeat: a change\n",
+        )
+        .unwrap();
 
-            fs::write(
-                root.join(".sampo/changesets/a.md"),
-                format!("---\nmaven/com.example/{inheritor}: patch\n---\n\nfix: a change\n"),
-            )
-            .unwrap();
-            fs::write(
-                root.join(".sampo/changesets/b.md"),
-                format!("---\nmaven/com.example/{dependency}: major\n---\n\nfeat: a change\n"),
-            )
-            .unwrap();
+        run_release(root, false).expect("release should succeed");
 
-            run_release(root, false)
-                .unwrap_or_else(|err| panic!("{dependency}/{inheritor} should release: {err:?}"));
-
-            for path in ["pom.xml", &format!("{inheritor}/pom.xml")] {
-                assert!(
-                    read_pom(&root.join(path)).contains("<version>2.0.0</version>"),
-                    "{path} should follow the major bump for {dependency}/{inheritor}"
-                );
-            }
-        }
+        assert!(read_pom(&root.join("dependency/pom.xml")).contains("<version>2.0.0</version>"));
+        let parent = read_pom(&root.join("pom.xml"));
+        assert!(parent.contains("<version>1.0.1</version>"), "{parent}");
+        let inheritor = read_pom(&root.join("inheritor/pom.xml"));
+        assert!(
+            inheritor.contains("<version>1.0.1</version>")
+                && inheritor.contains("<version>2.0.0</version>"),
+            "the inheritor follows its parent's patch and pins the new dependency: {inheritor}"
+        );
     }
 
     #[test]
@@ -4322,32 +4436,34 @@ end
     }
 
     #[test]
-    fn fixed_group_lands_on_one_bump_level_when_a_member_is_raised_late() {
-        // `m` is only reached through its fixed group, and `z`'s major arrives after the
-        // group was already settled at patch. Without re-propagation the two split, and
-        // a fixed group silently released at inconsistent versions.
+    fn fixed_group_raise_reaches_dependents_left_in_range_at_patch() {
+        // `b` can be settled at patch, leaving `c`'s `~1.0` in range, before `a`'s minor
+        // raises it out of that range. The raise must reach `c` again, or `c` keeps a
+        // requirement `b`'s new version no longer meets.
         let mut workspace = TestWorkspace::new();
-        workspace.add_crate("dep", "1.0.0");
-        workspace.add_crate("m", "1.0.0");
-        workspace.add_crate("z", "1.0.0");
-        workspace.add_dependency("z", "dep", "1.0.0");
-        workspace.set_config("[packages]\nfixed = [[\"cargo/m\", \"cargo/z\"]]\n");
-        workspace.add_changeset(&["m"], Bump::Patch, "fix: m");
-        workspace.add_changeset(&["dep"], Bump::Major, "feat: dep");
+        workspace.add_crate("a", "1.0.0");
+        workspace.add_crate("b", "1.0.0");
+        workspace.add_crate("c", "1.0.0");
+        workspace.add_dependency_with_constraint("c", "b", "~1.0");
+        workspace.set_config(
+            "[packages]\nbump_dependents = \"out-of-range\"\nfixed = [[\"cargo/a\", \"cargo/b\"]]\n",
+        );
+        workspace.add_changeset(&["a"], Bump::Minor, "feat: a");
+        workspace.add_changeset(&["b"], Bump::Patch, "fix: b");
 
         workspace
             .run_release(false)
             .expect("release should succeed");
 
-        workspace.assert_crate_version("dep", "2.0.0");
-        workspace.assert_crate_version("z", "2.0.0");
-        workspace.assert_crate_version("m", "2.0.0");
+        workspace.assert_crate_version("a", "1.1.0");
+        workspace.assert_crate_version("b", "1.1.0");
+        workspace.assert_crate_version("c", "1.0.1");
     }
 
     #[test]
     fn fixed_group_follows_a_linked_raise() {
-        // The linked raise on `x` lands after the cascade settled `d`/`e` at patch, so the
-        // fixed group has to be re-settled or it releases below its dependency.
+        // The linked raise on `d` lands after the cascade settled `d`/`e` at patch, so the
+        // fixed group has to be re-settled or `e` releases below `d`.
         let mut workspace = TestWorkspace::new();
         workspace.add_crate("x", "1.0.0");
         workspace.add_crate("y", "1.0.0");
@@ -4355,7 +4471,7 @@ end
         workspace.add_crate("e", "1.0.0");
         workspace.add_dependency("d", "x", "1.0.0");
         workspace.set_config(
-            "[packages]\nlinked = [[\"cargo/x\", \"cargo/y\"]]\nfixed = [[\"cargo/d\", \"cargo/e\"]]\n",
+            "[packages]\nlinked = [[\"cargo/x\", \"cargo/y\", \"cargo/d\"]]\nfixed = [[\"cargo/d\", \"cargo/e\"]]\n",
         );
         workspace.add_changeset(&["x"], Bump::Patch, "fix: x");
         workspace.add_changeset(&["y"], Bump::Major, "feat: y");
@@ -4367,6 +4483,64 @@ end
         workspace.assert_crate_version("x", "2.0.0");
         workspace.assert_crate_version("d", "2.0.0");
         workspace.assert_crate_version("e", "2.0.0");
+        workspace.assert_changelog_contains("d", "Bumped due to linked dependency group policy");
+        workspace.assert_changelog_contains("e", "Bumped due to fixed dependency group policy");
+    }
+
+    #[test]
+    fn fixed_member_raised_by_its_linked_group_names_the_linked_group() {
+        // `p` has no changeset: its fixed group alone would patch it, the major comes
+        // from `r` through its linked group.
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("p", "1.0.0");
+        workspace.add_crate("q", "1.0.0");
+        workspace.add_crate("r", "1.0.0");
+        workspace.set_config(
+            "[packages]\nfixed = [[\"cargo/p\", \"cargo/q\"]]\nlinked = [[\"cargo/p\", \"cargo/r\"]]\n",
+        );
+        workspace.add_changeset(&["q"], Bump::Patch, "fix: q");
+        workspace.add_changeset(&["r"], Bump::Major, "feat: r");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        workspace.assert_crate_version("p", "2.0.0");
+        let p = workspace.read_changelog("p");
+        assert!(
+            p.contains("### Major changes\n\n- Bumped due to linked dependency group policy"),
+            "{p}"
+        );
+        assert!(!p.contains("fixed dependency group policy"), "{p}");
+    }
+
+    #[test]
+    fn linked_group_is_not_named_for_a_patch_its_fixed_group_gave() {
+        // `p` only follows `q`'s cascade patch through its fixed group: a linked group
+        // never releases a package, so its linked partner's patch is not the cause.
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("core", "1.0.0");
+        workspace.add_crate("p", "1.0.0");
+        workspace.add_crate("q", "1.0.0");
+        workspace.add_crate("r", "1.0.0");
+        workspace.add_dependency("q", "core", "1.0.0");
+        workspace.set_config(
+            "[packages]\nfixed = [[\"cargo/p\", \"cargo/q\"]]\nlinked = [[\"cargo/p\", \"cargo/r\"]]\n",
+        );
+        workspace.add_changeset(&["core"], Bump::Minor, "feat: core");
+        workspace.add_changeset(&["r"], Bump::Patch, "fix: r");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        workspace.assert_crate_version("p", "1.0.1");
+        let p = workspace.read_changelog("p");
+        assert!(
+            p.contains("### Patch changes\n\n- Bumped due to fixed dependency group policy"),
+            "{p}"
+        );
+        assert!(!p.contains("linked dependency group policy"), "{p}");
     }
 
     #[test]
@@ -4430,6 +4604,50 @@ end
             parent_changelog
                 .contains("Bumped to stay aligned with the packages it shares a version with"),
             "expected the structural coupling entry: {parent_changelog}"
+        );
+    }
+
+    #[test]
+    fn structural_raise_above_own_changesets_is_explained() {
+        pin_main_branch();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
+
+        fs::write(
+            root.join("pom.xml"),
+            "<project>\n  <groupId>com.example</groupId>\n  <artifactId>parent</artifactId>\n  <version>1.0.0</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>core</module>\n  </modules>\n</project>\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("core")).unwrap();
+        fs::write(
+            root.join("core/pom.xml"),
+            maven_child("parent", "core", "1.0.0"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(".sampo/changesets/c.md"),
+            "---\nmaven/com.example/core: minor\n---\n\nfeat: core change\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".sampo/changesets/p.md"),
+            "---\nmaven/com.example/parent: patch\n---\n\nfix: parent change\n",
+        )
+        .unwrap();
+
+        run_release(root, false).unwrap();
+
+        let parent_changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
+        assert!(
+            parent_changelog.contains(
+                "### Minor changes\n\n- Bumped to stay aligned with the packages it shares a version with"
+            ),
+            "{parent_changelog}"
+        );
+        assert!(
+            parent_changelog.contains("### Patch changes\n\n- fix: parent change"),
+            "{parent_changelog}"
         );
     }
 
