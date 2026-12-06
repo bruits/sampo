@@ -7,3 +7,4 @@ data
 codeql-db/
 *.sarif
 .DS_Store
+packages/sampo-*/bin/

@@ -98,10 +98,8 @@ jobs:
         with:
           node-version: 24
 
-      # Must run before Sampo, which skips the carriers once they are on npm
-      # (their committed dirs hold no binary).
-      - name: Publish npm platform packages
-        run: bash scripts/publish-npm-platform-packages.sh dist
+      - name: Assemble npm platform binaries
+        run: bash scripts/assemble-npm-binaries.sh dist
 
       - name: Run Sampo to release & publish
         id: sampo
