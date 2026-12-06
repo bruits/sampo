@@ -1,5 +1,14 @@
 # sampo-github-action
 
+## 0.23.1 — 2026-12-06
+
+### Patch changes
+
+- [7c27fed](https://github.com/bruits/sampo/commit/7c27fedabab996e945ab06d5e4c735b3898a9e5f) Fixed `dry-run: true` with `command: auto`, which still pushed the release branch and opened or updated its PR. — Thanks @goulvenclech!
+- [3d7ad76](https://github.com/bruits/sampo/commit/3d7ad76a0e0d6eeb0cca604ced9c9eb5e18e8228) In Rust (Cargo) projects, fixed `sampo release` when crates that inherit `workspace.package.version` get different versions: it wrote the changelogs and then failed. `sampo release` and `sampo release --dry-run` now refuse such a plan before they write a manifest or a changelog, and name the crates. — Thanks @jrandolf!
+- [65cf166](https://github.com/bruits/sampo/commit/65cf166e78d1c43876bd663fa52cec64cd9303ad) Fixed `sampo release` and `sampo pre` for packages of different ecosystems that share a name: one could get the version of the other, and a release of one ecosystem could require the tools of another, such as `cargo` for an npm-only release. — Thanks @jrandolf!
+- [7c27fed](https://github.com/bruits/sampo/commit/7c27fedabab996e945ab06d5e4c735b3898a9e5f) Fixed `sampo release` printing each dependency constraint warning twice when it also picks up changesets preserved from a pre-release. — Thanks @goulvenclech!
+
 ## 0.23.0 — 2026-11-29
 
 ### Minor changes

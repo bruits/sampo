@@ -1,6 +1,6 @@
 [package]
 name = "sampo-github-bot"
-version = "0.4.17"
+version = "0.4.18"
 license = "MIT"
 authors = ["Goulven Clech <goulven.clech@protonmail.com>"]
 edition = "2024"
@@ -26,4 +26,4 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 thiserror = "2"
 jsonwebtoken = { version = "10.4", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 reqwest = { version = "0.13", features = ["json"] }
-sampo-core = { version = "0.21.0", path = "../sampo-core" }
+sampo-core = { version = "0.22.0", path = "../sampo-core" }
