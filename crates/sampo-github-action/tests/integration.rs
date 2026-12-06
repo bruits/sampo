@@ -1038,6 +1038,159 @@ fn test_a_failed_publish_still_completes_the_releases_at_head() {
     assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
 }
 
+#[cfg(unix)]
+const PUBLISHED_WITH_AN_ARCHIVE: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"assets":[{"name":"foo-0.1.0-aarch64-apple-darwin.tar.gz","state":"uploaded","browser_download_url":"https://example.com/foo-0.1.0-aarch64-apple-darwin.tar.gz","digest":"sha256:e062264a502ada4a747585b322023572b0b8812e0a4127ac6f1f030481ee986a"}]}"#;
+
+#[cfg(unix)]
+struct Distribution {
+    ws: TestWorkspace,
+    tap: TempDir,
+    origin: TempDir,
+    env_vars: FxHashMap<String, String>,
+}
+
+#[cfg(unix)]
+impl Distribution {
+    fn new(command: &str, package: &str) -> Self {
+        let ws = TestWorkspace::new();
+        setup_publish_workspace(&ws);
+        let origin = add_bare_origin(&ws);
+        let tap = TempDir::new().expect("Failed to create tap dir");
+        git(tap.path(), &["init", "--quiet", "--bare"]);
+        write_git_config(
+            &ws,
+            &format!(
+                "[[distribute.homebrew]]\npackage = \"{package}\"\ntap = \"file://{}\"\ndescription = \"Foo\"\nhomepage = \"https://example.com\"\nlicense = \"MIT\"\n",
+                tap.path().display()
+            ),
+        );
+
+        let (api_url, _) = serve_github(Some(PUBLISHED_WITH_AN_ARCHIVE), "201 Created");
+        let mut env_vars = FxHashMap::default();
+        for (key, value) in [
+            ("GITHUB_WORKSPACE", ws.path().to_string_lossy().to_string()),
+            ("INPUT_COMMAND", command.to_string()),
+            ("INPUT_DRY_RUN", "false".to_string()),
+            ("INPUT_CREATE_GITHUB_RELEASE", "true".to_string()),
+            ("GITHUB_REPOSITORY", "owner/repo".to_string()),
+            ("GITHUB_TOKEN", "token".to_string()),
+            ("GITHUB_API_URL", api_url),
+            // Keep the developer's git configuration (signing, credentials) out of the tap.
+            ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ] {
+            env_vars.insert(key.to_string(), value);
+        }
+        Self {
+            ws,
+            tap,
+            origin,
+            env_vars,
+        }
+    }
+
+    fn tap_commits(&self) -> Vec<String> {
+        let output = Command::new("git")
+            .args(["log", "--all", "--format=%s by %an"])
+            .current_dir(self.tap.path())
+            .output()
+            .expect("failed to read the tap");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_distribute_command_feeds_the_tap_from_a_tag_checkout() {
+    let mut distribution = Distribution::new("distribute", "foo");
+    git(distribution.ws.path(), &["tag", "foo-v0.1.0"]);
+    // A workflow triggered by the tag: no release branch is checked out.
+    distribution
+        .env_vars
+        .insert("GITHUB_REF_NAME".to_string(), "foo-v0.1.0".to_string());
+
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+
+    assert_success(&output);
+    assert_eq!(
+        distribution.tap_commits(),
+        ["foo 0.1.0 by github-actions[bot]"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_auto_distributes_once_the_release_is_published() {
+    let mut distribution = Distribution::new("auto", "foo");
+    distribution
+        .env_vars
+        .insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
+
+    distribution
+        .env_vars
+        .insert("INPUT_DRY_RUN".to_string(), "true".to_string());
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("would push Formula/foo.rb") && stdout.contains("class Foo < Formula"),
+        "{stdout}"
+    );
+    assert!(distribution.tap_commits().is_empty());
+
+    distribution
+        .env_vars
+        .insert("INPUT_DRY_RUN".to_string(), "false".to_string());
+    distribution.env_vars.insert(
+        "INPUT_CREATE_GITHUB_RELEASE".to_string(),
+        "false".to_string(),
+    );
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Skipping distribution"), "{stdout}");
+    assert_eq!(list_tags(distribution.origin.path()), "foo-v0.1.0");
+    assert!(distribution.tap_commits().is_empty());
+
+    distribution.env_vars.insert(
+        "INPUT_CREATE_GITHUB_RELEASE".to_string(),
+        "true".to_string(),
+    );
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+    assert_success(&output);
+    assert_eq!(
+        distribution.tap_commits(),
+        ["foo 0.1.0 by github-actions[bot]"]
+    );
+
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+    assert_success(&output);
+    assert_eq!(distribution.tap_commits().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_wrong_distribute_entry_fails_before_anything_is_published() {
+    let mut distribution = Distribution::new("auto", "cargo/missing");
+    distribution
+        .env_vars
+        .insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
+
+    let output = run_action(&[], &distribution.env_vars, distribution.ws.path());
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the entry names no package");
+    assert!(
+        stderr.contains("distribute.homebrew entry 1: package 'cargo/missing' not found"),
+        "{stderr}"
+    );
+    assert_eq!(list_tags(distribution.ws.path()), "");
+    assert!(distribution.tap_commits().is_empty());
+}
+
 /// Regression test: dry-run mode should NOT push tags or create GitHub releases.
 /// This prevents accidental side effects when validating publish commands.
 #[test]

@@ -123,6 +123,16 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 > [!TIP]
 > Use `--cargo-args`, `--npm-args`, `--hex-args`, `--pypi-args`, `--packagist-args`, `--maven-args`, or `--rubygems-args` to forward extra arguments to a specific ecosystem. Arguments after `--` are forwarded to all ecosystems. A package that gets `--dry-run` this way is neither published nor tagged.
 
+#### 4. Distribute binaries
+
+If your packages ship binaries, run `sampo distribute` to send each release to the channels of the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo takes the archives and their checksums from the GitHub Release of each version tag on the current commit. Set `GITHUB_TOKEN` or `GH_TOKEN` to stay clear of GitHub's anonymous rate limit. A channel that already holds the release is left as it is, so the command can run again after a failure, and exits with code `2` when every channel is up to date. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+
+> [!IMPORTANT]
+> Build the archives in your own workflow, and attach them to the GitHub Release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input.
+
+> [!TIP]
+> Use `--tag <tag>` to distribute the release of another commit, for example the latest release right after you add a channel, and `--dry-run` to see what each channel would receive.
+
 #### Pre-release versions
 
 Run `sampo pre` to manage pre-release versions for one or more packages.
@@ -171,6 +181,10 @@ fixed = [["cargo/pkg-a", "cargo/pkg-b"], ["cargo/pkg-c", "cargo/pkg-d"]]
 linked = [["cargo/pkg-e", "cargo/pkg-f"], ["cargo/pkg-g", "cargo/pkg-h"]]
 mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]
 npm_stage = false
+
+[[distribute.homebrew]]
+package = "cargo/my-cli"
+tap = "owner/homebrew-tap"
 ```
 
 ### `[git]` section
@@ -263,19 +277,40 @@ A package, including a mirror's parent, can belong to several `fixed` and `linke
 
 `npm_stage`: Which npm packages `sampo publish` stages through [npm staged publishing](https://docs.npmjs.com/staged-publishing) (default: `false`), `true` for all of them or a list of patterns matched like `ignore`. A staged version goes live once a maintainer approves it, on npmjs.com or with `npm stage approve`. Sampo tags it when staging and skips it on later runs, so after a rejection, release a new version or delete the tag. A version staged by a run that then failed has no tag, and npm refuses to stage it again until it is approved or rejected. Staging needs npm 11.15.0, pnpm 11.3.0, or Yarn 4.16.0 or later, and Bun packages are staged through npm, with npm's credentials.
 
+### `[distribute]` section
+
+Lists the channels `sampo distribute` sends each release to. A channel is an array of tables, with one entry per package and destination.
+
+Sampo finds the archive of each platform by its file name. The name must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`, and end with `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, or `.zip`. When a platform has both a `gnu` and a `musl` build, Sampo takes the `gnu` one. The other files of the release are ignored. Homebrew downloads the archives without credentials, so the releases of a private repository cannot be installed from a tap.
+
+#### `[[distribute.homebrew]]`
+
+Writes the formula `Formula/<name>.rb` from the macOS and Linux archives of the release (arm64 and x86_64), and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`, as Homebrew drops the `homebrew-` prefix. Pre-releases are skipped, and a tap that holds a newer version is left alone.
+
+`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
+
+`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, and git's own credentials when it is not set.
+
+`name`: The name of the formula (default: the package name).
+
+`description`, `homepage`, `license`: What `brew info` shows (default: the description, homepage, and license of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/), and Homebrew's style checks limit a `description` to 80 characters.
+
+`binaries`: The executables to install from the archives (default: one, named after the package).
+
 ## Commands
 
 All commands should be run from the root of the repository:
 
-| Command         | Description                                                                                    |
-| --------------- | ---------------------------------------------------------------------------------------------- |
-| `sampo help`    | Show commands or the help of the given subcommand(s)                                           |
-| `sampo init`    | Initialize Sampo in the current repository                                                     |
-| `sampo add`     | Create a new changeset                                                                         |
-| `sampo pre`     | Manage pre-release versions (enter or exit pre-release mode)                                   |
-| `sampo release` | Consume changesets, and prepare release(s) (bump versions and changelogs)                      |
-| `sampo publish` | Publish packages to registries and tag current versions                                        |
-| `sampo update`  | Update Sampo CLI to the latest version. Optional: can be disabled with `--no-default-features` |
+| Command            | Description                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `sampo help`       | Show commands or the help of the given subcommand(s)                                           |
+| `sampo init`       | Initialize Sampo in the current repository                                                     |
+| `sampo add`        | Create a new changeset                                                                         |
+| `sampo pre`        | Manage pre-release versions (enter or exit pre-release mode)                                   |
+| `sampo release`    | Consume changesets, and prepare release(s) (bump versions and changelogs)                      |
+| `sampo publish`    | Publish packages to registries and tag current versions                                        |
+| `sampo distribute` | Send the binaries of released packages to the `[distribute]` channels, such as a Homebrew tap  |
+| `sampo update`     | Update Sampo CLI to the latest version. Optional: can be disabled with `--no-default-features` |
 
 For detailed command options, use `sampo help <command>` or `sampo <command> --help`.
 
