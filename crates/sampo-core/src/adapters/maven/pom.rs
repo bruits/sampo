@@ -1,10 +1,10 @@
-use crate::adapters::{format_command_display, has_flag};
+use crate::adapters::{has_flag, normalize_path, run_logged};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
 use crate::types::{PackageInfo, PackageKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use tree_sitter::{Language, Node, Parser, Tree};
@@ -256,17 +256,11 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
     cmd.current_dir(manifest_dir);
     cmd.args(publish_args(dry_run, extra_args));
 
-    println!("Running: {}", format_command_display(&cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish(
-                "mvn not found in PATH; ensure Apache Maven is installed to publish packages"
-                    .to_string(),
-            )
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(&mut cmd, || {
+        SampoError::Publish(
+            "mvn not found in PATH; ensure Apache Maven is installed to publish packages"
+                .to_string(),
+        )
     })?;
 
     if !status.success() {
@@ -1240,27 +1234,6 @@ fn dependency_key(
         _ => return None,
     };
     Some(format!("{group}/{artifact}"))
-}
-
-/// Resolve `.` and `..` components without touching the filesystem, so module paths
-/// like `../sibling` compare equal regardless of how they were spelled.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(component),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

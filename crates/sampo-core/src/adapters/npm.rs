@@ -1,5 +1,7 @@
+use crate::adapters::registry::http_client;
 use crate::adapters::{
-    PublishOutcome, format_command_display, has_flag, require_on_path, wants_dry_run,
+    PublishOutcome, constraint_contains_prerelease, dry_run_error, has_flag, normalize_path,
+    raw_span, require_on_path, run_logged, spawn_error, wants_dry_run,
 };
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
@@ -11,7 +13,7 @@ use serde_json::Value as JsonValue;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -294,20 +296,6 @@ fn find_dependency_constraint(manifest: &JsonValue, dep_name: &str) -> Option<St
         }
     }
     None
-}
-
-/// Heuristic: a constraint contains a pre-release tag when a digit is followed by `-`
-/// then an alphanumeric character (e.g. `1.0.0-beta`), excluding hyphen-range separators
-/// which always have surrounding spaces.
-fn constraint_contains_prerelease(constraint: &str) -> bool {
-    let bytes = constraint.as_bytes();
-    for i in 1..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'-' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_alphanumeric()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// A pinned version is a bare `M.m.p` string with no operator or wildcard.
@@ -636,14 +624,7 @@ pub(super) fn publish_dry_run(
     for (package, manifest) in packages {
         let outcome = NpmAdapter
             .publish(manifest, true, stage, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
+            .map_err(|err| dry_run_error(package, err))?;
 
         if outcome == PublishOutcome::DryRunSkipped {
             skipped.push(package.display_name(true));
@@ -660,16 +641,10 @@ fn run_publish_step(
     manifest_path: &Path,
     package: &str,
 ) -> Result<()> {
-    println!("Running: {}", format_command_display(&cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish(format!(
-                "{program} not found in PATH; ensure {program} is installed to publish packages"
-            ))
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(&mut cmd, || {
+        SampoError::Publish(format!(
+            "{program} not found in PATH; ensure {program} is installed to publish packages"
+        ))
     })?;
     if !status.success() {
         return Err(SampoError::Publish(format!(
@@ -810,11 +785,9 @@ fn require_version(program: &str, dir: &Path, floor: (u32, u32, u32), hint: &str
         .current_dir(dir)
         .output()
         .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
+            spawn_error(err, || {
                 SampoError::Publish(format!("{program} not found in PATH. {hint}"))
-            } else {
-                SampoError::Io(err)
-            }
+            })
         })?;
 
     if !output.status.success() {
@@ -991,14 +964,12 @@ fn detect_yarn_publish(dir: &Path) -> Result<YarnPublish> {
         .current_dir(dir)
         .output()
         .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
+            spawn_error(err, || {
                 SampoError::Publish(
                     "yarn not found in PATH; ensure yarn is installed to publish packages"
                         .to_string(),
                 )
-            } else {
-                SampoError::Io(err)
-            }
+            })
         })?;
 
     if !output.status.success() {
@@ -1175,10 +1146,7 @@ fn version_exists_on_registry(
 
     let url = build_registry_url(base_url, package_name)?;
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .user_agent(crate::USER_AGENT)
-        .build()
+    let client = http_client()
         .map_err(|err| SampoError::Publish(format!("failed to build HTTP client: {}", err)))?;
 
     // Private registries may require auth even for reads; this direct HTTP call
@@ -1289,13 +1257,11 @@ fn version_exists_via_npm(
         cmd.current_dir(dir);
     }
     let output = cmd.output().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
+        spawn_error(err, || {
             SampoError::Publish(format!(
                 "npm not found in PATH; it is needed to read .npmrc when checking '{spec}' against a private registry. Set NPM_TOKEN/NODE_AUTH_TOKEN or install npm."
             ))
-        } else {
-            SampoError::Io(err)
-        }
+        })
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1622,14 +1588,12 @@ fn regenerate_npm_lockfile(workspace_root: &Path) -> Result<()> {
     cmd.args(&args).current_dir(workspace_root);
 
     let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
+        spawn_error(err, || {
             SampoError::Release(format!(
                 "{} not found in PATH; ensure {} is installed to regenerate {}",
                 program, program, lockfile_name
             ))
-        } else {
-            SampoError::Io(err)
-        }
+        })
     })?;
 
     if !status.success() {
@@ -1804,25 +1768,6 @@ pub fn update_manifest_versions(
     }
 
     Ok((output, applied))
-}
-
-/// Compute the byte span of a `RawValue` within the original JSON source.
-fn raw_span(raw: &RawValue, source: &str) -> Result<(usize, usize)> {
-    let slice = raw.get();
-    let start = unsafe { slice.as_ptr().offset_from(source.as_ptr()) };
-    if start < 0 {
-        return Err(SampoError::Release(
-            "internal error: RawValue is not derived from the provided JSON source".into(),
-        ));
-    }
-    let start = start as usize;
-    if start + slice.len() > source.len() {
-        return Err(SampoError::Release(
-            "internal error: RawValue span exceeds JSON source bounds".into(),
-        ));
-    }
-    let end = start + slice.len();
-    Ok((start, end))
 }
 
 fn compute_dependency_specifier(old_spec: &str, new_version: &str) -> Option<String> {
@@ -2086,7 +2031,7 @@ fn expand_npm_member_pattern(
                 .map_err(|e| WorkspaceError::InvalidWorkspace(format!("glob error: {}", e)))?;
             if path.is_dir() {
                 if path.join("package.json").exists() {
-                    paths.insert(clean_path(&path));
+                    paths.insert(normalize_path(&path));
                 }
             } else if path
                 .file_name()
@@ -2094,11 +2039,11 @@ fn expand_npm_member_pattern(
                 .unwrap_or(false)
                 && let Some(parent) = path.parent()
             {
-                paths.insert(clean_path(parent));
+                paths.insert(normalize_path(parent));
             }
         }
     } else {
-        let candidate = clean_path(&root.join(pattern));
+        let candidate = normalize_path(&root.join(pattern));
         let manifest_path = candidate.join("package.json");
         if manifest_path.exists() {
             paths.insert(candidate);
@@ -2163,27 +2108,6 @@ fn collect_internal_deps(
     }
 
     (internal, internal_dev)
-}
-
-fn clean_path(path: &Path) -> PathBuf {
-    let mut result = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    result.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    result.pop();
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
-                result.push(component);
-            }
-        }
-    }
-    result
 }
 
 #[cfg(test)]

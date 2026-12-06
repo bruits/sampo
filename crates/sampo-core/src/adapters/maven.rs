@@ -1,12 +1,10 @@
+use crate::adapters::registry::Registry;
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::types::{PackageInfo, PackageKind};
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod pom;
 
@@ -14,9 +12,7 @@ const MAVEN_REPO_BASE: &str = "https://repo1.maven.org/maven2";
 
 // repo1.maven.org has no documented request quota (429s only target sustained
 // high-volume consumers); keep the same courtesy delay the other registries use.
-const MAVEN_RATE_LIMIT: Duration = Duration::from_millis(200);
-
-static MAVEN_LAST_CALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static REGISTRY: Registry = Registry::new("Maven", Duration::from_millis(200));
 
 /// Stateless adapter for Maven workspaces.
 ///
@@ -73,16 +69,10 @@ impl MavenAdapter {
 
         let (group_id, artifact_id) = split_coordinates(name)?;
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|e| {
-                SampoError::Publish(format!("failed to build HTTP client for Maven: {}", e))
-            })?;
+        let client = REGISTRY.client()?;
 
         let url = registry_url(group_id, artifact_id, version);
-        enforce_maven_rate_limit();
+        REGISTRY.throttle();
 
         let response = client.get(&url).send().map_err(|e| {
             SampoError::Publish(format!(
@@ -95,32 +85,7 @@ impl MavenAdapter {
         match status_code {
             StatusCode::OK => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| format!(" Retry-After: {}", value))
-                    .unwrap_or_default();
-                Err(SampoError::Publish(format!(
-                    "Maven registry returned 429 Too Many Requests for '{}@{}'.{}",
-                    name, version, retry_after
-                )))
-            }
-            other => {
-                let body = response.text().unwrap_or_default();
-                let snippet: String = body.trim().chars().take(300).collect();
-                let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let body_part = if snippet.is_empty() {
-                    String::new()
-                } else {
-                    format!(" body=\"{}\"", snippet)
-                };
-                Err(SampoError::Publish(format!(
-                    "Maven registry returned {} for '{}@{}'{}",
-                    other, name, version, body_part
-                )))
-            }
+            _ => Err(REGISTRY.status_error(response, name, version)),
         }
     }
 
@@ -159,42 +124,6 @@ fn registry_url(group_id: &str, artifact_id: &str, version: &str) -> String {
         "{MAVEN_REPO_BASE}/{}/{artifact_id}/{version}/{artifact_id}-{version}.pom",
         group_id.replace('.', "/")
     )
-}
-
-fn enforce_maven_rate_limit() {
-    let lock = MAVEN_LAST_CALL.get_or_init(|| Mutex::new(None));
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = Instant::now();
-    if let Some(last_call) = *guard {
-        let elapsed = now.saturating_duration_since(last_call);
-        if elapsed < MAVEN_RATE_LIMIT {
-            thread::sleep(MAVEN_RATE_LIMIT - elapsed);
-        }
-    }
-    *guard = Some(now);
-}
-
-pub(super) fn publish_dry_run(
-    packages: &[(&PackageInfo, &Path)],
-    extra_args: &[String],
-) -> Result<Vec<String>> {
-    for (package, manifest) in packages {
-        MavenAdapter
-            .publish(manifest, true, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
-    }
-
-    Ok(Vec::new())
 }
 
 /// Update a Maven POM with a new package version and refreshed dependency references.

@@ -1,25 +1,21 @@
-use crate::adapters::format_command_display;
+use crate::adapters::registry::Registry;
+use crate::adapters::{constraint_contains_prerelease, raw_span, run_logged};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
 use crate::types::{PackageInfo, PackageKind};
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
 use serde_json::Value as JsonValue;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const COMPOSER_MANIFEST: &str = "composer.json";
 const PACKAGIST_API_BASE: &str = "https://packagist.org/packages";
 
 // Packagist doesn't have strict rate limits for public API, but we add a small delay for courtesy
-const PACKAGIST_RATE_LIMIT: Duration = Duration::from_millis(200);
-
-static PACKAGIST_LAST_CALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static REGISTRY: Registry = Registry::new("Packagist", Duration::from_millis(200));
 
 /// Stateless adapter for Packagist/Composer packages.
 ///
@@ -126,15 +122,9 @@ impl PackagistAdapter {
             return Ok(false);
         }
 
-        enforce_packagist_rate_limit();
+        REGISTRY.throttle();
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|e| {
-                SampoError::Publish(format!("failed to build HTTP client for Packagist: {}", e))
-            })?;
+        let client = REGISTRY.client()?;
 
         let url = format!("{}/{}.json", PACKAGIST_API_BASE, name);
 
@@ -172,32 +162,7 @@ impl PackagistAdapter {
                 Ok(versions.contains_key(version) || versions.contains_key(&version_key))
             }
             StatusCode::NOT_FOUND => Ok(false),
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| format!(" Retry-After: {}", value))
-                    .unwrap_or_default();
-                Err(SampoError::Publish(format!(
-                    "Packagist registry returned 429 Too Many Requests for '{}@{}'.{}",
-                    name, version, retry_after
-                )))
-            }
-            other => {
-                let body = response.text().unwrap_or_default();
-                let snippet: String = body.trim().chars().take(300).collect();
-                let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let body_part = if snippet.is_empty() {
-                    String::new()
-                } else {
-                    format!(" body=\"{}\"", snippet)
-                };
-                Err(SampoError::Publish(format!(
-                    "Packagist registry returned {} for '{}@{}'{}",
-                    other, name, version, body_part
-                )))
-            }
+            _ => Err(REGISTRY.status_error(response, name, version)),
         }
     }
 
@@ -240,20 +205,12 @@ impl PackagistAdapter {
         cmd.current_dir(manifest_dir);
         cmd.arg("validate");
 
-        if !extra_args.is_empty() {
-            cmd.args(extra_args);
-        }
+        cmd.args(extra_args);
 
-        println!("Running: {}", format_command_display(&cmd));
-
-        let status = cmd.status().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                SampoError::Publish(
-                    "composer not found in PATH; install Composer to validate packages".to_string(),
-                )
-            } else {
-                SampoError::Io(err)
-            }
+        let status = run_logged(&mut cmd, || {
+            SampoError::Publish(
+                "composer not found in PATH; install Composer to validate packages".to_string(),
+            )
         })?;
 
         if !status.success() {
@@ -295,17 +252,11 @@ impl PackagistAdapter {
         let mut cmd = command("composer");
         cmd.arg("update").arg("--lock").current_dir(workspace_root);
 
-        println!("Running: {}", format_command_display(&cmd));
-
-        let status = cmd.status().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                SampoError::Release(
-                    "composer not found in PATH; install Composer to regenerate composer.lock"
-                        .to_string(),
-                )
-            } else {
-                SampoError::Io(err)
-            }
+        let status = run_logged(&mut cmd, || {
+            SampoError::Release(
+                "composer not found in PATH; install Composer to regenerate composer.lock"
+                    .to_string(),
+            )
         })?;
 
         if !status.success() {
@@ -318,26 +269,6 @@ impl PackagistAdapter {
         println!("composer.lock updated.");
         Ok(())
     }
-}
-
-pub(super) fn publish_dry_run(
-    packages: &[(&PackageInfo, &Path)],
-    extra_args: &[String],
-) -> Result<Vec<String>> {
-    for (package, manifest) in packages {
-        PackagistAdapter
-            .publish(manifest, true, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
-    }
-
-    Ok(Vec::new())
 }
 
 pub(super) fn check_dependency_constraint(
@@ -491,22 +422,6 @@ fn is_packagist_url(url: &str) -> bool {
     host == "packagist.org" || host == "repo.packagist.org"
 }
 
-fn enforce_packagist_rate_limit() {
-    let lock = PACKAGIST_LAST_CALL.get_or_init(|| Mutex::new(None));
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = Instant::now();
-    if let Some(last_call) = *guard {
-        let elapsed = now.saturating_duration_since(last_call);
-        if elapsed < PACKAGIST_RATE_LIMIT {
-            thread::sleep(PACKAGIST_RATE_LIMIT - elapsed);
-        }
-    }
-    *guard = Some(now);
-}
-
 /// Update a composer.json manifest with a new package version and refreshed dependency requirements.
 pub fn update_manifest_versions(
     manifest_path: &Path,
@@ -614,25 +529,6 @@ pub fn update_manifest_versions(
     Ok((output, applied))
 }
 
-/// Compute the byte span of a `RawValue` within the original JSON source.
-fn raw_span(raw: &RawValue, source: &str) -> Result<(usize, usize)> {
-    let slice = raw.get();
-    let start = unsafe { slice.as_ptr().offset_from(source.as_ptr()) };
-    if start < 0 {
-        return Err(SampoError::Release(
-            "internal error: RawValue is not derived from the provided JSON source".into(),
-        ));
-    }
-    let start = start as usize;
-    if start + slice.len() > source.len() {
-        return Err(SampoError::Release(
-            "internal error: RawValue span exceeds JSON source bounds".into(),
-        ));
-    }
-    let end = start + slice.len();
-    Ok((start, end))
-}
-
 fn find_dependency_constraint(manifest: &JsonValue, dep_name: &str) -> Option<String> {
     for key in ["require", "require-dev"] {
         if let Some(deps) = manifest.get(key).and_then(JsonValue::as_object)
@@ -660,17 +556,6 @@ fn parse_composer_version(s: &str) -> Option<(u64, u64, u64)> {
         2 => Some((parts[0].parse().ok()?, parts[1].parse().ok()?, 0)),
         _ => None,
     }
-}
-
-fn constraint_contains_prerelease(constraint: &str) -> bool {
-    let bytes = constraint.as_bytes();
-    for i in 1..bytes.len().saturating_sub(1) {
-        if bytes[i] == b'-' && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_alphanumeric()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// A pinned version is a bare `M.m.p` string with no operator, wildcard, or conjunction.

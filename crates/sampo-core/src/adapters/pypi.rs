@@ -1,24 +1,20 @@
+use crate::adapters::registry::Registry;
 use crate::adapters::scan::LazyScan;
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::types::PackageInfo;
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod pip;
 
 const PYPI_API_BASE: &str = "https://pypi.org/pypi";
 
 // PyPI doesn't have strict rate limits for JSON API, but we add a small delay for courtesy
-const PYPI_RATE_LIMIT: Duration = Duration::from_millis(200);
-
-static PYPI_LAST_CALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static REGISTRY: Registry = Registry::new("PyPI", Duration::from_millis(200));
 
 pub(super) fn validate_release_plan(
     members: &[PackageInfo],
@@ -86,18 +82,12 @@ impl PyPIAdapter {
             return Ok(false);
         }
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|e| {
-                SampoError::Publish(format!("failed to build HTTP client for PyPI: {}", e))
-            })?;
+        let client = REGISTRY.client()?;
 
         // PyPI uses normalized package names (lowercase, hyphens instead of underscores)
         let normalized_name = normalize_package_name(name);
         let url = format!("{}/{}/json", PYPI_API_BASE, normalized_name);
-        enforce_pypi_rate_limit();
+        REGISTRY.throttle();
 
         let response = client.get(&url).send().map_err(|e| {
             SampoError::Publish(format!(
@@ -129,36 +119,11 @@ impl PyPIAdapter {
                 Ok(releases.contains_key(version))
             }
             StatusCode::NOT_FOUND => Ok(false),
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| format!(" Retry-After: {}", value))
-                    .unwrap_or_default();
-                Err(SampoError::Publish(format!(
-                    "PyPI registry returned 429 Too Many Requests for '{}@{}'.{}",
-                    name, version, retry_after
-                )))
-            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(SampoError::Publish(format!(
                 "PyPI registry returned {} for '{}@{}'; authentication may be required",
                 status_code, name, version
             ))),
-            other => {
-                let body = response.text().unwrap_or_default();
-                let snippet: String = body.trim().chars().take(300).collect();
-                let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let body_part = if snippet.is_empty() {
-                    String::new()
-                } else {
-                    format!(" body=\"{}\"", snippet)
-                };
-                Err(SampoError::Publish(format!(
-                    "PyPI registry returned {} for '{}@{}'{}",
-                    other, name, version, body_part
-                )))
-            }
+            _ => Err(REGISTRY.status_error(response, name, version)),
         }
     }
 
@@ -197,42 +162,6 @@ pub(super) fn check_dependency_constraint(
     };
 
     pip::check_pep440_constraint(&constraint, new_version)
-}
-
-pub(super) fn publish_dry_run(
-    packages: &[(&PackageInfo, &Path)],
-    extra_args: &[String],
-) -> Result<Vec<String>> {
-    for (package, manifest) in packages {
-        PyPIAdapter
-            .publish(manifest, true, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
-    }
-
-    Ok(Vec::new())
-}
-
-fn enforce_pypi_rate_limit() {
-    let lock = PYPI_LAST_CALL.get_or_init(|| Mutex::new(None));
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = Instant::now();
-    if let Some(last_call) = *guard {
-        let elapsed = now.saturating_duration_since(last_call);
-        if elapsed < PYPI_RATE_LIMIT {
-            thread::sleep(PYPI_RATE_LIMIT - elapsed);
-        }
-    }
-    *guard = Some(now);
 }
 
 /// Normalize a Python package name according to PEP 503.

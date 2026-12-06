@@ -3,26 +3,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 #[test]
-fn clean_path_collapses_segments() {
-    let input = Path::new("/a/b/../c/./d");
-    let expected = PathBuf::from("/a/c/d");
-    assert_eq!(clean_path(input), expected);
-}
-
-#[test]
-fn clean_path_prevents_escaping_root() {
-    // Test that we can't escape beyond root directory
-    let input = Path::new("/a/../..");
-    let expected = PathBuf::from("/");
-    assert_eq!(clean_path(input), expected);
-
-    // Test with relative paths
-    let input = Path::new("a/../..");
-    let expected = PathBuf::from("");
-    assert_eq!(clean_path(input), expected);
-}
-
-#[test]
 fn cargo_adapter_is_publishable_checks_manifest() {
     let adapter = CargoAdapter;
     // This test would require a real manifest file, so it's mainly a compilation check

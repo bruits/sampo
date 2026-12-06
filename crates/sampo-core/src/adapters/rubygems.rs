@@ -1,24 +1,20 @@
-use crate::adapters::format_command_display;
+use crate::adapters::registry::Registry;
+use crate::adapters::run_logged;
 use crate::adapters::scan::LazyScan;
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
 use crate::types::{ConstraintCheckResult, PackageInfo};
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod gemspec;
 
 const RUBYGEMS_API_BASE: &str = "https://rubygems.org/api/v2/rubygems";
 
 // rubygems.org allows 10 API requests per second per IP; stay well under it.
-const RUBYGEMS_RATE_LIMIT: Duration = Duration::from_millis(200);
-
-static RUBYGEMS_LAST_CALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static REGISTRY: Registry = Registry::new("RubyGems", Duration::from_millis(200));
 
 /// Stateless adapter for Ruby gems, published to rubygems.org with Bundler lockfiles.
 pub(super) struct RubyGemsAdapter;
@@ -69,16 +65,10 @@ impl RubyGemsAdapter {
             None => gemspec::semver_to_gem(version),
         };
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|e| {
-                SampoError::Publish(format!("failed to build HTTP client for RubyGems: {}", e))
-            })?;
+        let client = REGISTRY.client()?;
 
         let url = format!("{RUBYGEMS_API_BASE}/{name}/versions/{published}.json");
-        enforce_rubygems_rate_limit();
+        REGISTRY.throttle();
 
         let response = client.get(&url).send().map_err(|e| {
             SampoError::Publish(format!(
@@ -91,32 +81,7 @@ impl RubyGemsAdapter {
         match status_code {
             StatusCode::OK => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| format!(" Retry-After: {}", value))
-                    .unwrap_or_default();
-                Err(SampoError::Publish(format!(
-                    "RubyGems registry returned 429 Too Many Requests for '{}@{}'.{}",
-                    name, published, retry_after
-                )))
-            }
-            other => {
-                let body = response.text().unwrap_or_default();
-                let snippet: String = body.trim().chars().take(300).collect();
-                let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let body_part = if snippet.is_empty() {
-                    String::new()
-                } else {
-                    format!(" body=\"{}\"", snippet)
-                };
-                Err(SampoError::Publish(format!(
-                    "RubyGems registry returned {} for '{}@{}'{}",
-                    other, name, published, body_part
-                )))
-            }
+            _ => Err(REGISTRY.status_error(response, name, &published)),
         }
     }
 
@@ -175,17 +140,11 @@ impl RubyGemsAdapter {
             let mut cmd = command("bundle");
             cmd.arg("lock").current_dir(&dir);
 
-            println!("Running: {}", format_command_display(&cmd));
-
-            let status = cmd.status().map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    SampoError::Release(
-                        "bundle not found in PATH; install Bundler to regenerate Gemfile.lock"
-                            .to_string(),
-                    )
-                } else {
-                    SampoError::Io(err)
-                }
+            let status = run_logged(&mut cmd, || {
+                SampoError::Release(
+                    "bundle not found in PATH; install Bundler to regenerate Gemfile.lock"
+                        .to_string(),
+                )
             })?;
 
             if !status.success() {
@@ -204,17 +163,11 @@ impl RubyGemsAdapter {
 }
 
 fn run_gem(cmd: &mut std::process::Command, manifest_path: &Path) -> Result<()> {
-    println!("Running: {}", format_command_display(cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish(
-                "gem not found in PATH; ensure Ruby and RubyGems are installed to publish gems"
-                    .to_string(),
-            )
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(cmd, || {
+        SampoError::Publish(
+            "gem not found in PATH; ensure Ruby and RubyGems are installed to publish gems"
+                .to_string(),
+        )
     })?;
 
     if !status.success() {
@@ -250,42 +203,6 @@ pub(super) fn check_dependency_constraint(
     new_version: &str,
 ) -> Result<ConstraintCheckResult> {
     gemspec::check_dependency_constraint(manifest_path, dep_name, new_version)
-}
-
-pub(super) fn publish_dry_run(
-    packages: &[(&PackageInfo, &Path)],
-    extra_args: &[String],
-) -> Result<Vec<String>> {
-    for (package, manifest) in packages {
-        RubyGemsAdapter
-            .publish(manifest, true, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
-    }
-
-    Ok(Vec::new())
-}
-
-fn enforce_rubygems_rate_limit() {
-    let lock = RUBYGEMS_LAST_CALL.get_or_init(|| Mutex::new(None));
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = Instant::now();
-    if let Some(last_call) = *guard {
-        let elapsed = now.saturating_duration_since(last_call);
-        if elapsed < RUBYGEMS_RATE_LIMIT {
-            thread::sleep(RUBYGEMS_RATE_LIMIT - elapsed);
-        }
-    }
-    *guard = Some(now);
 }
 
 /// Update a gemspec's literal version and its requirements on sibling gems.
