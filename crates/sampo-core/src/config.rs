@@ -82,6 +82,8 @@ pub struct Config {
     pub changesets_tags: Vec<String>,
     pub fixed_dependencies: Vec<Vec<String>>,
     pub linked_dependencies: Vec<Vec<String>>,
+    /// Parent first, then the packages that carry its version.
+    pub mirrored_dependencies: Vec<Vec<String>>,
     pub bump_dependents: BumpDependents,
     pub ignore_unpublished: bool,
     pub ignore: Vec<String>,
@@ -113,6 +115,7 @@ impl Default for Config {
             changesets_tags: Vec::new(),
             fixed_dependencies: Vec::new(),
             linked_dependencies: Vec::new(),
+            mirrored_dependencies: Vec::new(),
             bump_dependents: BumpDependents::default(),
             ignore_unpublished: false,
             ignore: Vec::new(),
@@ -258,6 +261,7 @@ impl Config {
             .unwrap_or_default();
 
         let linked_dependencies = parse_groups(packages_table, "linked")?;
+        let mirrored_dependencies = parse_groups(packages_table, "mirrored")?;
 
         let git_table = value.get("git").and_then(|v| v.as_table());
 
@@ -333,6 +337,7 @@ impl Config {
             changesets_tags,
             fixed_dependencies,
             linked_dependencies,
+            mirrored_dependencies,
             bump_dependents,
             ignore_unpublished,
             ignore,
@@ -653,6 +658,23 @@ mod tests {
         assert_eq!(
             config.fixed_dependencies,
             vec![vec!["pkg-a".to_string(), "pkg-b".to_string()]]
+        );
+    }
+
+    #[test]
+    fn reads_mirrored_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(
+            temp.path().join(".sampo/config.toml"),
+            "[packages]\nmirrored = [[\"cargo/cli\", \"npm/cli-linux\"]]\n",
+        )
+        .unwrap();
+
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(
+            config.mirrored_dependencies,
+            vec![vec!["cargo/cli".to_string(), "npm/cli-linux".to_string()]]
         );
     }
 

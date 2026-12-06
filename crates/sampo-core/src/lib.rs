@@ -6,6 +6,7 @@ pub mod errors;
 pub mod filters;
 pub mod git;
 pub mod markdown;
+pub mod mirror;
 pub mod prerelease;
 pub mod process;
 pub mod publish;
@@ -34,6 +35,7 @@ pub use filters::{
 };
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;
+pub use mirror::{mirror_parents, refuse_mirror_changesets, validate_mirrors};
 pub use prerelease::{
     VersionChange, enter_prerelease, exit_prerelease, restore_preserved_changesets,
     validate_prerelease_entry,

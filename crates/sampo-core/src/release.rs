@@ -2,6 +2,7 @@ use crate::adapters::PackageAdapter;
 use crate::adapters::cargo::{ManifestMetadata, update_workspace_root_manifest};
 use crate::errors::{Result, SampoError, io_error_with_path};
 use crate::filters::should_ignore_package;
+use crate::mirror::{mirror_parents, mirrored_groups, refuse_mirror_changesets, validate_mirrors};
 use crate::types::{
     Bump, ChangelogCategory, ConstraintCheckResult, ConstraintViolation, DependencyUpdate,
     PackageInfo, PackageKind, PackageSpecifier, ReleaseOutput, ReleasedPackage, SpecResolution,
@@ -109,7 +110,7 @@ pub fn build_dependency_updates(updates: &[(String, String)]) -> Vec<DependencyU
         .collect()
 }
 
-fn resolve_package_spec<'a>(
+pub(crate) fn resolve_package_spec<'a>(
     workspace: &'a Workspace,
     spec: &PackageSpecifier,
 ) -> Result<&'a PackageInfo> {
@@ -164,7 +165,7 @@ fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Re
     }
 }
 
-fn resolve_config_groups(
+pub(crate) fn resolve_config_groups(
     workspace: &Workspace,
     groups: &[Vec<String>],
     section: &str,
@@ -182,12 +183,14 @@ fn resolve_config_groups(
     Ok(resolved)
 }
 
-/// The fixed groups Sampo enforces: the user's `packages.fixed` config plus any implicit
-/// groups an ecosystem derives from its structure (Maven parent-inherited versions).
+/// The fixed groups Sampo enforces: the user's `packages.fixed` config, each
+/// `packages.mirrored` parent with its mirrors, and any implicit groups an ecosystem
+/// derives from its structure (Maven parent-inherited versions).
 /// Overlapping groups are merged so no package lands in two.
 fn enforced_fixed_groups(workspace: &Workspace, config: &Config) -> Result<Vec<Vec<String>>> {
     let mut groups =
         resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?;
+    groups.extend(mirrored_groups(workspace, config)?);
     groups.extend(PackageAdapter::implicit_fixed_groups(workspace));
     Ok(merge_overlapping_groups(groups))
 }
@@ -318,7 +321,10 @@ pub fn detect_all_dependency_explanations(
     for group in resolve_config_groups(workspace, &config.linked_dependencies, "packages.linked")? {
         groups.push((GroupPolicy::Linked, group));
     }
-    for group in PackageAdapter::implicit_fixed_groups(workspace) {
+    for group in mirrored_groups(workspace, config)?
+        .into_iter()
+        .chain(PackageAdapter::implicit_fixed_groups(workspace))
+    {
         groups.push((GroupPolicy::Structural, group));
     }
 
@@ -603,14 +609,18 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
         )));
     }
 
-    // Validate fixed dependencies configuration
-    validate_fixed_dependencies(&config, &workspace)?;
+    validate_package_groups(&config, &workspace)?;
 
     let changesets_dir = workspace.root.join(".sampo").join("changesets");
     let prerelease_dir = workspace.root.join(".sampo").join("prerelease");
 
     let current_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
     let preserved_changesets = load_changesets(&prerelease_dir, &config.changesets_tags)?;
+    refuse_mirror_changesets(
+        &workspace,
+        &config,
+        current_changesets.iter().chain(&preserved_changesets),
+    )?;
     let preserved_targets = collect_preserved_targets(&preserved_changesets, &workspace)?;
 
     // The plan of the current changesets alone, which stands unless preserved ones ship too.
@@ -814,13 +824,18 @@ pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput
         )));
     }
 
-    validate_fixed_dependencies(&config, &workspace)?;
+    validate_package_groups(&config, &workspace)?;
 
     let changesets_dir = workspace.root.join(".sampo").join("changesets");
     let prerelease_dir = workspace.root.join(".sampo").join("prerelease");
 
     let current_changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
     let preserved_changesets = load_changesets(&prerelease_dir, &config.changesets_tags)?;
+    refuse_mirror_changesets(
+        &workspace,
+        &config,
+        current_changesets.iter().chain(&preserved_changesets),
+    )?;
     let preserved_targets = collect_preserved_targets(&preserved_changesets, &workspace)?;
 
     if current_changesets.is_empty() && preserved_changesets.is_empty() {
@@ -2094,6 +2109,21 @@ fn prepare_release_plan(
         }
     }
 
+    // A mirror shares its parent's level through their group, but takes its exact version.
+    let parents = mirror_parents(ws, config)?;
+    let new_version_by_id: BTreeMap<String, String> = releases
+        .iter()
+        .map(|(identifier, _, newv)| (identifier.clone(), newv.clone()))
+        .collect();
+    for (identifier, _, newv) in &mut releases {
+        if let Some(parent_version) = parents
+            .get(identifier)
+            .and_then(|parent| new_version_by_id.get(parent))
+        {
+            newv.clone_from(parent_version);
+        }
+    }
+
     Ok(releases)
 }
 
@@ -2307,6 +2337,11 @@ fn apply_releases(
             .entry(pkg_name)
             .or_default()
             .extend(explanations);
+    }
+
+    for (mirror, parent) in mirror_parents(ws, cfg)? {
+        let parent_messages = messages_by_pkg.get(&parent).cloned().unwrap_or_default();
+        messages_by_pkg.insert(mirror, parent_messages);
     }
 
     let release_date_display = compute_release_date_display(cfg)?;
@@ -2903,9 +2938,9 @@ fn update_changelog(
     Ok(())
 }
 
-/// Validate fixed dependencies configuration against the workspace
-fn validate_fixed_dependencies(config: &Config, workspace: &Workspace) -> Result<()> {
+fn validate_package_groups(config: &Config, workspace: &Workspace) -> Result<()> {
     resolve_config_groups(workspace, &config.fixed_dependencies, "packages.fixed")?;
+    validate_mirrors(workspace, config)?;
     Ok(())
 }
 

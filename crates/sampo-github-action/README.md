@@ -60,7 +60,7 @@ jobs:
 
 ### Creating GitHub Releases and Discussions
 
-Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets. To release only some packages, such as one app in a monorepo, set it to a comma-separated list of package names instead (e.g., `my-app`).
+Set the `create-github-release` input to `true` to create a GitHub Release for each new tag, except a `packages.mirrored` mirror's, with notes generated from the changesets it includes. If a release fails, rerunning the job completes the missing tags, releases, and assets. To release only some packages, such as one app in a monorepo, set it to a comma-separated list of package names instead (e.g., `my-app`).
 
 To also open a GitHub Discussion for each release, set `open-discussion` to `true` (all packages) or a comma-separated list of package names (e.g., `sampo,sampo-github-action`). Use `discussion-category` to specify the target category.
 

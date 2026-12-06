@@ -88,6 +88,7 @@ pub fn run_publish(
 ) -> Result<PublishOutput> {
     let ws = discover_workspace(root)?;
     let config = Config::load(&ws.root)?;
+    crate::mirror::validate_mirrors(&ws, &config)?;
 
     let branch = current_branch()?;
     if !config.is_release_branch(&branch) {
@@ -1395,6 +1396,22 @@ fn main() {
             }
             other => panic!("expected Release error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn run_publish_refuses_a_mirror_behind_its_parent() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.1.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+
+        let err = workspace.run_publish(true).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("'cargo/bin' is at 1.0.0, but it mirrors 'cargo/cli' at 1.1.0"),
+            "{err}"
+        );
     }
 
     #[test]

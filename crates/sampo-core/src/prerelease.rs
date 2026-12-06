@@ -1,6 +1,8 @@
 use crate::adapters::PackageAdapter;
+use crate::config::Config;
 use crate::discover_workspace;
 use crate::errors::{Result, SampoError};
+use crate::mirror::{mirrored_groups, validate_mirrors};
 use crate::release::{
     merge_overlapping_groups, parse_version_string, preflight_lockfile_tools, regenerate_lockfile,
     restore_prerelease_changesets,
@@ -124,6 +126,9 @@ fn resolve_targets<'a>(
         ));
     }
 
+    let config = Config::load(&workspace.root)?;
+    let parents = validate_mirrors(workspace, &config)?;
+
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut targets = Vec::new();
 
@@ -151,19 +156,26 @@ fn resolve_targets<'a>(
         };
 
         let identifier = info.canonical_identifier().to_string();
+        if let Some(parent) = parents.get(&identifier) {
+            return Err(SampoError::Prerelease(format!(
+                "Package '{identifier}' mirrors '{parent}'. Name '{parent}' instead."
+            )));
+        }
         if seen.insert(identifier) {
             targets.push(info);
         }
     }
 
     // A module whose version is inherited from another manifest cannot move on its own,
-    // so pull its whole coupling group in. Merging first keeps multi-level chains together.
-    let coupled: BTreeSet<String> =
-        merge_overlapping_groups(PackageAdapter::implicit_fixed_groups(workspace))
-            .into_iter()
-            .filter(|group| group.iter().any(|id| seen.contains(id)))
-            .flatten()
-            .collect();
+    // and a mirror carries its parent's version, so pull their whole group in. Merging
+    // first keeps multi-level chains together.
+    let mut groups = PackageAdapter::implicit_fixed_groups(workspace);
+    groups.extend(mirrored_groups(workspace, &config)?);
+    let coupled: BTreeSet<String> = merge_overlapping_groups(groups)
+        .into_iter()
+        .filter(|group| group.iter().any(|id| seen.contains(id)))
+        .flatten()
+        .collect();
 
     for info in &workspace.members {
         let identifier = info.canonical_identifier().to_string();

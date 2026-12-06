@@ -9,7 +9,7 @@ use sampo_core::{
     errors::{Result, SampoError},
     exit_prerelease,
     filters::filter_members,
-    restore_preserved_changesets,
+    mirror_parents, restore_preserved_changesets,
     types::{PackageSpecifier, SpecResolution, format_ambiguity_options},
     validate_prerelease_entry,
 };
@@ -268,6 +268,7 @@ fn visible_packages(
     include_kind: bool,
 ) -> Result<Vec<(String, PackageSpecifier)>> {
     let config = Config::load(&workspace.root)?;
+    let mirrors = mirror_parents(workspace, &config)?;
     let members = filter_members(workspace, &config)
         .unwrap_or_else(|_| workspace.members.iter().collect::<Vec<_>>());
 
@@ -275,7 +276,7 @@ fn visible_packages(
     let mut out = Vec::new();
     for info in members {
         let identifier = info.canonical_identifier().to_string();
-        if !seen.insert(identifier) {
+        if mirrors.contains_key(&identifier) || !seen.insert(identifier) {
             continue;
         }
         let spec = PackageSpecifier {
