@@ -104,7 +104,7 @@ pub struct ReleaseArgs {
 
 #[derive(Debug, Args, Default)]
 #[command(after_long_help = "\
-Examples:\n  sampo distribute --dry-run\n  sampo distribute --tag my-app-v1.2.0\n\nBehavior:\n  - Reads the published GitHub release of each version tag at HEAD: asset names, URLs, and checksums.\n  - Sends each release to the [distribute] channels of its package, and leaves alone a channel that already holds it.\n  - Tries every channel, then fails if one did not go through. Run it again to retry.\n\nHOMEBREW_TAP_TOKEN authenticates the push to a tap over HTTPS, and GITHUB_TOKEN the release lookup.")]
+Examples:\n  sampo distribute --dry-run\n  sampo distribute --tag my-app-v1.2.0\n\nBehavior:\n  - Reads the published GitHub release of each version tag at HEAD: asset names, URLs, and checksums.\n  - Sends each release to the [distribute] channels of its package, and leaves alone a channel that already holds it. A bucket receives every asset again.\n  - Tries every channel, then fails if one did not go through. Run it again to retry.\n\nHOMEBREW_TAP_TOKEN authenticates the push to a tap over HTTPS, AUR_SSH_PRIVATE_KEY the push to the AUR, the AWS CLI's own credentials the upload to a bucket, and GITHUB_TOKEN the release lookup.")]
 pub struct DistributeArgs {
     /// Dry-run: show what each channel would receive without pushing anything
     #[arg(long)]

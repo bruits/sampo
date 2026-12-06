@@ -101,6 +101,16 @@ A Homebrew tap is another repository, where the workflow's `GITHUB_TOKEN` cannot
     HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 ```
 
+The other channels read their credentials from the environment too. The AUR takes the SSH private key of your AUR account as `AUR_SSH_PRIVATE_KEY`, and a bucket takes the credentials of the AWS CLI, a tool GitHub-hosted runners have installed:
+
+```yaml
+  env:
+    AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+    AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    AWS_DEFAULT_REGION: us-east-1
+```
+
 When another step or job creates the GitHub Releases after Sampo has published, run the action again with `command: distribute` once they exist. It distributes the releases of the tags on the checked-out commit, whatever branch or tag triggered the run. The checkout needs its tags (`fetch-depth: 0` or `fetch-tags: true`).
 
 ### Using outputs to conditionally run steps

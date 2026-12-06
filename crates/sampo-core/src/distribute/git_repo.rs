@@ -1,56 +1,158 @@
 //! Updates a git repository that serves as a package index, such as a Homebrew tap.
 
-use crate::adapters::spawn_error;
+use super::run;
 use crate::errors::{Result, SampoError};
+use semver::Version;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use tempfile::TempDir;
+use std::process::Command;
+use tempfile::{NamedTempFile, TempDir};
+
+/// The environment variable that authenticates against a remote, when it is set. Git's own
+/// credentials do otherwise.
+#[derive(Clone, Copy)]
+pub(super) enum Credential {
+    Token(&'static str),
+    SshKey(&'static str),
+}
+
+impl Credential {
+    fn variable(self) -> &'static str {
+        match self {
+            Self::Token(variable) | Self::SshKey(variable) => variable,
+        }
+    }
+
+    fn value(self) -> Option<String> {
+        std::env::var(self.variable())
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    }
+}
+
+pub(super) struct Manifest<'a> {
+    pub url: &'a str,
+    pub credential: Credential,
+    /// The remote's default branch when `None`.
+    pub branch: Option<&'a str>,
+    /// Paths and contents. The first file is the one that declares the version.
+    pub files: &'a [(&'a str, &'a str)],
+    pub declared_version: fn(&str) -> Option<&str>,
+    pub version: &'a str,
+    pub message: &'a str,
+}
+
+impl Manifest<'_> {
+    /// Returns whether the repository changed, and what happened in words.
+    pub fn push(&self, identity: &[String]) -> Result<(bool, String)> {
+        let checkout = Checkout::clone(self.url, self.credential)?;
+        // An older release, distributed late, must not take the repository backwards.
+        let current = self.files.first().and_then(|(path, _)| checkout.read(path));
+        if let Some(current) = current.as_deref().and_then(self.declared_version)
+            && let (Ok(current), Ok(new)) = (Version::parse(current), Version::parse(self.version))
+            && current > new
+        {
+            return Ok((
+                false,
+                format!("left alone, as it already holds the newer {current}"),
+            ));
+        }
+
+        Ok(
+            if checkout.push(self.files, self.message, identity, self.branch)? {
+                let paths: Vec<&str> = self.files.iter().map(|(path, _)| *path).collect();
+                (true, format!("pushed {}", paths.join(" and ")))
+            } else {
+                (false, "already up to date".to_string())
+            },
+        )
+    }
+}
 
 /// A shallow clone in a temporary directory. Commands that reach the remote run there and never
 /// in the workspace, whose git configuration may hold the workflow's own credentials
 /// (`actions/checkout` stores its token as an `http.extraheader`).
-pub(super) struct Checkout {
+struct Checkout {
     dir: TempDir,
     url: String,
     config: Vec<(String, String)>,
-    /// Named when a push fails, as an HTTP remote was given no token.
-    missing_token: Option<String>,
+    /// Kept until the checkout goes, as it holds the private key `ssh_command` names.
+    _ssh_key: Option<NamedTempFile>,
+    ssh_command: Option<String>,
+    hint: Option<String>,
 }
 
 impl Checkout {
-    /// Authenticates with the token in `token_variable` when it is set, and with git's own
-    /// credentials otherwise.
-    pub fn clone(url: &str, token_variable: &str) -> Result<Self> {
-        let has_token = std::env::var(token_variable).is_ok_and(|token| !token.is_empty());
-        let checkout = Self {
+    fn clone(url: &str, credential: Credential) -> Result<Self> {
+        let value = credential.value();
+        let variable = credential.variable();
+        let mut checkout = Self {
             dir: tempfile::tempdir()?,
             url: url.to_string(),
-            config: token_config(url, has_token.then_some(token_variable)),
-            missing_token: (!has_token && http_origin(url).is_some())
-                .then(|| token_variable.to_string()),
+            config: Vec::new(),
+            _ssh_key: None,
+            ssh_command: None,
+            hint: None,
         };
+        match (credential, value) {
+            (Credential::Token(_), Some(_)) => checkout.config = token_config(url, variable),
+            (Credential::Token(_), None) if http_origin(url).is_some() => {
+                checkout.hint = Some(format!(
+                    "Set {variable} to a token with write access to the repository"
+                ));
+            }
+            (Credential::Token(_), None) => {}
+            (Credential::SshKey(_), Some(key)) => {
+                let file = ssh_key_file(&key)?;
+                checkout.ssh_command = Some(ssh_command(file.path()));
+                checkout._ssh_key = Some(file);
+            }
+            (Credential::SshKey(_), None) => {
+                checkout.hint = Some(format!(
+                    "Set {variable} to an SSH private key with write access to the repository"
+                ));
+            }
+        }
         // No `--branch`: it fails on an empty repository, which a new tap is.
-        run(
+        let cloned = run(
             checkout
                 .git(checkout.dir.path())
                 .args(["clone", "--quiet", "--depth", "1", "--", url, "repo"]),
             &format!("git clone of {url}"),
-        )?;
+        );
+        // An HTTP remote is read without a token, while SSH needs its key from the clone on.
+        match credential {
+            Credential::Token(_) => cloned?,
+            Credential::SshKey(_) => checkout.hinted(cloned)?,
+        };
         Ok(checkout)
+    }
+
+    fn hinted<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| match (&self.hint, error) {
+            (Some(hint), SampoError::Distribute(message)) => {
+                SampoError::Distribute(format!("{message}. {hint}"))
+            }
+            (_, error) => error,
+        })
     }
 
     fn path(&self) -> PathBuf {
         self.dir.path().join("repo")
     }
 
-    pub fn read(&self, file: &str) -> Option<String> {
+    fn read(&self, file: &str) -> Option<String> {
         fs::read_to_string(self.path().join(file)).ok()
     }
 
-    /// Commits and pushes `files` when they change the repository, and returns whether anything
-    /// was pushed. `identity` comes from [`identity`].
-    pub fn push(&self, files: &[(&str, &str)], message: &str, identity: &[String]) -> Result<bool> {
+    fn push(
+        &self,
+        files: &[(&str, &str)],
+        message: &str,
+        identity: &[String],
+        branch: Option<&str>,
+    ) -> Result<bool> {
         let repo = self.path();
         for (file, contents) in files {
             let target = repo.join(file);
@@ -82,27 +184,26 @@ impl Checkout {
                 .args(["commit", "--quiet", "-m", message]),
             "git commit",
         )?;
-        // The branch is the remote's default one, or git's own on an empty repository.
-        let branch = run(
-            self.git(&repo).args(["symbolic-ref", "--short", "HEAD"]),
-            "git symbolic-ref",
-        )?;
-        let branch = String::from_utf8_lossy(&branch.stdout);
-        run(
+        let branch = match branch {
+            Some(branch) => branch.to_string(),
+            // The remote's default branch, or git's own on an empty repository.
+            None => {
+                let head = run(
+                    self.git(&repo).args(["symbolic-ref", "--short", "HEAD"]),
+                    "git symbolic-ref",
+                )?;
+                String::from_utf8_lossy(&head.stdout).trim().to_string()
+            }
+        };
+        self.hinted(run(
             self.git(&repo).args([
                 "push",
                 "--quiet",
                 "origin",
-                &format!("HEAD:refs/heads/{}", branch.trim()),
+                &format!("HEAD:refs/heads/{branch}"),
             ]),
             &format!("git push to {}", self.url),
-        )
-        .map_err(|error| match (&self.missing_token, error) {
-            (Some(variable), SampoError::Git(message)) => SampoError::Git(format!(
-                "{message}. Set {variable} to a token with write access to the repository"
-            )),
-            (_, error) => error,
-        })?;
+        ))?;
         Ok(true)
     }
 
@@ -116,6 +217,9 @@ impl Checkout {
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .envs(config_env(inherited, &self.config));
+        if let Some(ssh_command) = &self.ssh_command {
+            command.env("GIT_SSH_COMMAND", ssh_command);
+        }
         command
     }
 }
@@ -146,8 +250,8 @@ fn http_origin(url: &str) -> Option<String> {
 /// The token stays in the environment, where the helper reads it, so it reaches no argument,
 /// URL, or file. The empty values clear the user's stored credential and `Authorization`
 /// header for this remote, which would win over the token otherwise.
-fn token_config(url: &str, variable: Option<&str>) -> Vec<(String, String)> {
-    let (Some(variable), Some(origin)) = (variable, http_origin(url)) else {
+fn token_config(url: &str, variable: &str) -> Vec<(String, String)> {
+    let Some(origin) = http_origin(url) else {
         return Vec::new();
     };
 
@@ -162,6 +266,27 @@ fn token_config(url: &str, variable: Option<&str>) -> Vec<(String, String)> {
         ),
         (format!("http.{url}.extraheader"), String::new()),
     ]
+}
+
+/// A key pasted into a CI secret may come with CRLF line ends or without its last newline, and
+/// ssh refuses both.
+fn ssh_key_file(key: &str) -> Result<NamedTempFile> {
+    // Created for its owner alone, which ssh requires of a private key.
+    let mut file = NamedTempFile::new()?;
+    for line in key.trim().lines() {
+        writeln!(file, "{}", line.trim_end())?;
+    }
+    file.flush()?;
+    Ok(file)
+}
+
+/// `accept-new` trusts the host a runner meets for the first time, and still refuses a host
+/// whose known key changed.
+fn ssh_command(key: &Path) -> String {
+    format!(
+        "ssh -i '{}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new",
+        key.display().to_string().replace('\'', "'\\''")
+    )
 }
 
 /// The `-c` options carrying the committer identity of `workspace` to a commit made elsewhere.
@@ -182,21 +307,6 @@ pub(super) fn identity(workspace: &Path) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn run(command: &mut Command, action: &str) -> Result<Output> {
-    let output = command.output().map_err(|e| {
-        spawn_error(e, || {
-            SampoError::Git("git not found in PATH; install git to distribute releases".into())
-        })
-    })?;
-    if !output.status.success() {
-        return Err(SampoError::Git(format!(
-            "{action} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(output)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,8 +317,14 @@ mod tests {
         let checkout = Checkout {
             dir: tempfile::tempdir().unwrap(),
             url: TAP.to_string(),
-            config: token_config(TAP, token.then_some("SAMPO_TEST_TAP_TOKEN")),
-            missing_token: None,
+            config: if token {
+                token_config(TAP, "SAMPO_TEST_TAP_TOKEN")
+            } else {
+                Vec::new()
+            },
+            _ssh_key: None,
+            ssh_command: None,
+            hint: None,
         };
         let global = checkout.dir.path().join("gitconfig");
         fs::write(&global, user_config).unwrap();
@@ -278,6 +394,24 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn the_ssh_command_names_any_key_path_as_one_argument() {
+        let key = Path::new("/tmp/a b'c $HOME/key");
+        let command = ssh_command(key);
+        let arguments = command.strip_prefix("ssh ").unwrap();
+
+        let output = Command::new("sh")
+            .args(["-c", &format!("set -- {arguments}; printf '%s' \"$2\"")])
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "/tmp/a b'c $HOME/key"
+        );
+    }
+
+    #[test]
     fn the_configuration_is_numbered_after_what_the_environment_carries() {
         let config = [
             ("a.b".to_string(), "1".to_string()),
@@ -303,14 +437,13 @@ mod tests {
     }
 
     #[test]
-    fn no_token_or_no_http_remote_leaves_git_to_its_own_credentials() {
-        assert!(token_config(TAP, None).is_empty());
+    fn a_remote_that_is_not_http_leaves_git_to_its_own_credentials() {
         for url in [
             "git@github.com:o/r.git",
             "ssh://git@github.com/o/r.git",
             "file:///tmp/tap.git",
         ] {
-            assert!(token_config(url, Some("SAMPO_TEST_TAP_TOKEN")).is_empty());
+            assert!(token_config(url, "SAMPO_TEST_TAP_TOKEN").is_empty());
         }
     }
 }

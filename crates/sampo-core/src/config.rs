@@ -64,6 +64,93 @@ impl PackageSelection {
     }
 }
 
+/// One `[[distribute.<channel>]]` table, whose errors name its place in the file.
+struct DistributeEntry<'a> {
+    table: &'a toml::value::Table,
+    context: String,
+}
+
+impl DistributeEntry<'_> {
+    fn string(&self, key: &str) -> Result<Option<String>, SampoError> {
+        match self.table.get(key) {
+            None => Ok(None),
+            Some(value) => match value.as_str().map(str::trim) {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(SampoError::Config(format!(
+                    "{}: {key} must be a non-empty string",
+                    self.context
+                ))),
+            },
+        }
+    }
+
+    fn required(&self, key: &str) -> Result<String, SampoError> {
+        self.string(key)?
+            .ok_or_else(|| SampoError::Config(format!("{}: {key} is required", self.context)))
+    }
+
+    fn strings(&self, key: &str) -> Result<Vec<String>, SampoError> {
+        match self.table.get(key) {
+            None => Ok(Vec::new()),
+            Some(value) => value
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    SampoError::Config(format!(
+                        "{}: {key} must be a non-empty array of strings",
+                        self.context
+                    ))
+                }),
+        }
+    }
+}
+
+trait DistributeChannel: Sized {
+    const NAME: &'static str;
+    const KEYS: &'static [&'static str];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError>;
+
+    fn entries(distribute: &toml::value::Table) -> Result<Vec<Self>, SampoError> {
+        let name = Self::NAME;
+        let entries = match distribute.get(name) {
+            None => return Ok(Vec::new()),
+            Some(toml::Value::Array(entries)) => entries,
+            Some(_) => {
+                return Err(SampoError::Config(format!(
+                    "distribute.{name} must be an array of tables: write [[distribute.{name}]], not [distribute.{name}]"
+                )));
+            }
+        };
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let context = format!("distribute.{name} entry {}", index + 1);
+                let table = entry.as_table().ok_or_else(|| {
+                    SampoError::Config(format!(
+                        "{context} must be a table, as [[distribute.{name}]]"
+                    ))
+                })?;
+                if let Some(unknown) = table.keys().find(|key| !Self::KEYS.contains(&key.as_str()))
+                {
+                    return Err(SampoError::Config(format!(
+                        "{context}: unknown key '{unknown}' (expected one of: {})",
+                        Self::KEYS.join(", ")
+                    )));
+                }
+                Self::parse(&DistributeEntry { table, context })
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomebrewTap {
     /// May be left out in a workspace of one package.
@@ -79,8 +166,9 @@ pub struct HomebrewTap {
     pub binaries: Vec<String>,
 }
 
-impl HomebrewTap {
-    const KEYS: [&str; 7] = [
+impl DistributeChannel for HomebrewTap {
+    const NAME: &'static str = "homebrew";
+    const KEYS: &'static [&'static str] = &[
         "package",
         "tap",
         "name",
@@ -90,86 +178,106 @@ impl HomebrewTap {
         "binaries",
     ];
 
-    fn parse(entry: &toml::Value, context: &str) -> Result<Self, SampoError> {
-        let table = entry.as_table().ok_or_else(|| {
-            SampoError::Config(format!(
-                "{context} must be a table, as [[distribute.homebrew]]"
-            ))
-        })?;
-        if let Some(unknown) = table.keys().find(|key| !Self::KEYS.contains(&key.as_str())) {
-            return Err(SampoError::Config(format!(
-                "{context}: unknown key '{unknown}' (expected one of: {})",
-                Self::KEYS.join(", ")
-            )));
-        }
-
-        let string = |key: &str| match table.get(key) {
-            None => Ok(None),
-            Some(value) => match value.as_str().map(str::trim) {
-                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
-                _ => Err(SampoError::Config(format!(
-                    "{context}: {key} must be a non-empty string"
-                ))),
-            },
-        };
-
-        let binaries = match table.get("binaries") {
-            None => Vec::new(),
-            Some(value) => value
-                .as_array()
-                .filter(|items| !items.is_empty())
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .map(|item| item.as_str().map(str::to_string))
-                        .collect::<Option<Vec<String>>>()
-                })
-                .ok_or_else(|| {
-                    SampoError::Config(format!(
-                        "{context}: binaries must be a non-empty array of strings"
-                    ))
-                })?,
-        };
-
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
         Ok(Self {
-            package: string("package")?,
-            tap: string("tap")?
-                .ok_or_else(|| SampoError::Config(format!("{context}: tap is required")))?,
-            name: string("name")?,
-            description: string("description")?,
-            homepage: string("homepage")?,
-            license: string("license")?,
-            binaries,
+            package: entry.string("package")?,
+            tap: entry.required("tap")?,
+            name: entry.string("name")?,
+            description: entry.string("description")?,
+            homepage: entry.string("homepage")?,
+            license: entry.string("license")?,
+            binaries: entry.strings("binaries")?,
         })
     }
 }
 
-fn parse_distribute(value: Option<&toml::Value>) -> Result<Vec<HomebrewTap>, SampoError> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurPackage {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    /// AUR package name, `<package>-bin` by default.
+    pub name: Option<String>,
+    /// Git URL of the package repository, the AUR's by default.
+    pub repository: Option<String>,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    /// Executables the archives hold, the package name by default.
+    pub binaries: Vec<String>,
+}
+
+impl DistributeChannel for AurPackage {
+    const NAME: &'static str = "aur";
+    const KEYS: &'static [&'static str] = &[
+        "package",
+        "name",
+        "repository",
+        "description",
+        "homepage",
+        "license",
+        "binaries",
+    ];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+        Ok(Self {
+            package: entry.string("package")?,
+            name: entry.string("name")?,
+            repository: entry.string("repository")?,
+            description: entry.string("description")?,
+            homepage: entry.string("homepage")?,
+            license: entry.string("license")?,
+            binaries: entry.strings("binaries")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Bucket {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    pub bucket: String,
+    /// Key prefix the release tags go under, none by default.
+    pub prefix: Option<String>,
+    /// URL of an S3-compatible store, the AWS CLI's own by default.
+    pub endpoint: Option<String>,
+}
+
+impl DistributeChannel for S3Bucket {
+    const NAME: &'static str = "s3";
+    const KEYS: &'static [&'static str] = &["package", "bucket", "prefix", "endpoint"];
+
+    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+        Ok(Self {
+            package: entry.string("package")?,
+            bucket: entry.required("bucket")?,
+            prefix: entry.string("prefix")?,
+            endpoint: entry.string("endpoint")?,
+        })
+    }
+}
+
+type DistributeChannels = (Vec<HomebrewTap>, Vec<AurPackage>, Vec<S3Bucket>);
+
+fn parse_distribute(value: Option<&toml::Value>) -> Result<DistributeChannels, SampoError> {
     let Some(value) = value else {
-        return Ok(Vec::new());
+        return Ok(DistributeChannels::default());
     };
     let table = value
         .as_table()
         .ok_or_else(|| SampoError::Config("distribute must be a table".into()))?;
-    if let Some(unknown) = table.keys().find(|key| key.as_str() != "homebrew") {
+    let channels = [HomebrewTap::NAME, AurPackage::NAME, S3Bucket::NAME];
+    if let Some(unknown) = table.keys().find(|key| !channels.contains(&key.as_str())) {
         return Err(SampoError::Config(format!(
-            "distribute.{unknown} is not a distribution channel (expected: homebrew)"
+            "distribute.{unknown} is not a distribution channel (expected one of: {})",
+            channels.join(", ")
         )));
     }
 
-    match table.get("homebrew") {
-        None => Ok(Vec::new()),
-        Some(toml::Value::Array(entries)) => entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| {
-                HomebrewTap::parse(entry, &format!("distribute.homebrew entry {}", index + 1))
-            })
-            .collect(),
-        Some(_) => Err(SampoError::Config(
-            "distribute.homebrew must be an array of tables: write [[distribute.homebrew]], not [distribute.homebrew]".into(),
-        )),
-    }
+    Ok((
+        HomebrewTap::entries(table)?,
+        AurPackage::entries(table)?,
+        S3Bucket::entries(table)?,
+    ))
 }
 
 /// Configuration for Sampo
@@ -207,6 +315,8 @@ pub struct Config {
     /// Which npm packages `sampo publish` stages for approval.
     pub npm_stage: PackageSelection,
     pub distribute_homebrew: Vec<HomebrewTap>,
+    pub distribute_aur: Vec<AurPackage>,
+    pub distribute_s3: Vec<S3Bucket>,
 }
 
 impl Default for Config {
@@ -236,11 +346,19 @@ impl Default for Config {
             git_tag_unpublished: PackageSelection::All,
             npm_stage: PackageSelection::Never,
             distribute_homebrew: Vec::new(),
+            distribute_aur: Vec::new(),
+            distribute_s3: Vec::new(),
         }
     }
 }
 
 impl Config {
+    pub fn distributes(&self) -> bool {
+        !(self.distribute_homebrew.is_empty()
+            && self.distribute_aur.is_empty()
+            && self.distribute_s3.is_empty())
+    }
+
     /// Load configuration from .sampo/config.toml
     pub fn load(root: &Path) -> Result<Self, SampoError> {
         let base = root.join(".sampo");
@@ -434,7 +552,8 @@ impl Config {
             PackageSelection::Never,
         )?;
 
-        let distribute_homebrew = parse_distribute(value.get("distribute"))?;
+        let (distribute_homebrew, distribute_aur, distribute_s3) =
+            parse_distribute(value.get("distribute"))?;
 
         Ok(Self {
             version,
@@ -461,6 +580,8 @@ impl Config {
             git_tag_unpublished,
             npm_stage,
             distribute_homebrew,
+            distribute_aur,
+            distribute_s3,
         })
     }
 
@@ -1348,8 +1469,95 @@ binaries = [\"sampo\", \"cargo-sampo\"]
     }
 
     #[test]
+    fn reads_aur_packages_and_s3_buckets() {
+        let config = load_config(
+            "[[distribute.aur]]
+
+[[distribute.aur]]
+package = \"cargo/sampo\"
+name = \"sampo-cli-bin\"
+repository = \"ssh://git@example.com/sampo.git\"
+description = \"Automate releases\"
+homepage = \"https://example.com\"
+license = \"MIT\"
+binaries = [\"sampo\"]
+
+[[distribute.s3]]
+bucket = \"releases\"
+
+[[distribute.s3]]
+package = \"cargo/sampo\"
+bucket = \"releases\"
+prefix = \"sampo\"
+endpoint = \"https://example.com\"
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.distribute_aur,
+            [
+                AurPackage {
+                    package: None,
+                    name: None,
+                    repository: None,
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    binaries: Vec::new(),
+                },
+                AurPackage {
+                    package: Some("cargo/sampo".to_string()),
+                    name: Some("sampo-cli-bin".to_string()),
+                    repository: Some("ssh://git@example.com/sampo.git".to_string()),
+                    description: Some("Automate releases".to_string()),
+                    homepage: Some("https://example.com".to_string()),
+                    license: Some("MIT".to_string()),
+                    binaries: vec!["sampo".to_string()],
+                },
+            ]
+        );
+        assert_eq!(
+            config.distribute_s3,
+            [
+                S3Bucket {
+                    package: None,
+                    bucket: "releases".to_string(),
+                    prefix: None,
+                    endpoint: None,
+                },
+                S3Bucket {
+                    package: Some("cargo/sampo".to_string()),
+                    bucket: "releases".to_string(),
+                    prefix: Some("sampo".to_string()),
+                    endpoint: Some("https://example.com".to_string()),
+                },
+            ]
+        );
+        assert!(config.distribute_homebrew.is_empty());
+    }
+
+    #[test]
     fn rejects_distribute_entries_that_would_be_silently_ignored() {
         let cases = [
+            (
+                "[distribute.aur]
+name = \"a-bin\"
+",
+                "distribute.aur must be an array of tables: write [[distribute.aur]]",
+            ),
+            (
+                "[[distribute.aur]]
+tap = \"a/b\"
+",
+                "distribute.aur entry 1: unknown key 'tap'",
+            ),
+            (
+                "[[distribute.s3]]
+prefix = \"a\"
+",
+                "distribute.s3 entry 1: bucket is required",
+            ),
             (
                 "[distribute.homebrew]
 tap = \"a/b\"
@@ -1360,7 +1568,7 @@ tap = \"a/b\"
                 "[[distribute.hombrew]]
 tap = \"a/b\"
 ",
-                "distribute.hombrew is not a distribution channel (expected: homebrew)",
+                "distribute.hombrew is not a distribution channel (expected one of: homebrew, aur, s3)",
             ),
             (
                 "[[distribute.homebrew]]

@@ -24,7 +24,9 @@ pub use changeset::{
     ChangesetInfo, load_changesets, parse_changeset, render_changeset_markdown,
     render_changeset_markdown_with_tags,
 };
-pub use config::{AutomaticEntries, BumpDependents, Config, HomebrewTap, PackageSelection};
+pub use config::{
+    AurPackage, AutomaticEntries, BumpDependents, Config, HomebrewTap, PackageSelection, S3Bucket,
+};
 pub use distribute::{DistributeOutput, check_distribute_config, run_distribute};
 pub use enrichment::{
     AcknowledgmentStyle, Acknowledgments, CommitInfo, GitHubUserInfo, detect_github_repo_slug,

@@ -3,8 +3,15 @@ use crate::enrichment::detect_github_repo_slug_with_config;
 use crate::errors::{Result, SampoError};
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// An archive takes longer than an API answer.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Release {
@@ -14,6 +21,7 @@ pub(super) struct Release {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Asset {
+    id: u64,
     pub name: String,
     #[serde(rename = "browser_download_url")]
     pub url: String,
@@ -23,6 +31,18 @@ pub(super) struct Asset {
 }
 
 impl Asset {
+    /// The sha256 of an asset that [`GitHub::download`] can save under its own name, which
+    /// comes from the API and becomes a path.
+    pub fn downloadable(&self) -> Result<&str> {
+        if Path::new(&self.name).file_name() != Some(self.name.as_ref()) {
+            return Err(SampoError::GitHub(format!(
+                "the release asset '{}' has a name that is not a file name",
+                self.name
+            )));
+        }
+        self.sha256()
+    }
+
     pub fn sha256(&self) -> Result<&str> {
         self.digest
             .as_deref()
@@ -63,11 +83,31 @@ impl Repository {
     }
 }
 
+struct Hashed {
+    file: File,
+    hasher: Sha256,
+}
+
+impl Write for Hashed {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+const JSON: &str = "application/vnd.github+json";
+
 pub(super) struct GitHub {
     client: Client,
     api_url: String,
     slug: String,
     token: Option<String>,
+    repository: OnceCell<Repository>,
 }
 
 impl GitHub {
@@ -97,6 +137,7 @@ impl GitHub {
             api_url,
             slug,
             token,
+            repository: OnceCell::new(),
         })
     }
 
@@ -107,26 +148,78 @@ impl GitHub {
 
     /// The published release of `tag`, since `releases/tags/{tag}` never returns a draft.
     pub fn release(&self, tag: &str) -> Result<Option<Release>> {
-        let response = self.get(&format!("/releases/tags/{tag}"))?;
+        let response = self.get(&format!("/releases/tags/{tag}"), JSON, None)?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         self.parse(response).map(Some)
     }
 
-    pub fn repository(&self) -> Result<Repository> {
-        let response = self.get("")?;
-        self.parse(response)
+    /// Asked once, and only by a channel whose entry leaves some metadata out.
+    pub fn repository(&self) -> Result<&Repository> {
+        if let Some(repository) = self.repository.get() {
+            return Ok(repository);
+        }
+        let repository = self.parse(self.get("", JSON, None)?)?;
+        Ok(self.repository.get_or_init(|| repository))
     }
 
-    fn get(&self, path: &str) -> Result<Response> {
+    /// Saves `asset` in `dir` under its own name, and checks it against the digest of the
+    /// release. The API serves the assets of a private repository, which the download URL
+    /// does not.
+    pub fn download(&self, asset: &Asset, dir: &Path) -> Result<PathBuf> {
+        let name = asset.name.as_str();
+        let expected = asset.downloadable()?;
+
+        let mut response = self.get(
+            &format!("/releases/assets/{}", asset.id),
+            "application/octet-stream",
+            Some(DOWNLOAD_TIMEOUT),
+        )?;
+        if !response.status().is_success() {
+            return Err(SampoError::GitHub(format!(
+                "download of the release asset '{name}' responded with {}",
+                response.status()
+            )));
+        }
+        let path = dir.join(name);
+        let failed = |reason: &dyn std::fmt::Display| {
+            SampoError::GitHub(format!(
+                "download of the release asset '{name}' failed: {reason}"
+            ))
+        };
+        let mut file = Hashed {
+            file: File::create(&path)?,
+            hasher: Sha256::new(),
+        };
+        response
+            .copy_to(&mut file)
+            .map_err(|error| failed(&error))?;
+        let found: String = file
+            .hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !found.eq_ignore_ascii_case(expected) {
+            return Err(failed(&format_args!(
+                "its sha256 is {found}, and the release says {expected}"
+            )));
+        }
+        Ok(path)
+    }
+
+    fn get(&self, path: &str, accept: &str, timeout: Option<Duration>) -> Result<Response> {
         let mut request = self
             .client
             .get(format!("{}/repos/{}{}", self.api_url, self.slug, path))
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", accept)
             .header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
+        }
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
         }
         request
             .send()
