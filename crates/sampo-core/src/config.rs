@@ -1,7 +1,6 @@
 use crate::errors::SampoError;
 use crate::tag_template::TagTemplate;
 use crate::types::PackageKind;
-use rustc_hash::FxHashSet;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -260,25 +259,6 @@ impl Config {
 
         let linked_dependencies = parse_groups(packages_table, "linked")?;
 
-        // Check for overlapping packages between fixed and linked dependencies
-        let mut all_fixed_packages = FxHashSet::default();
-        for group in &fixed_dependencies {
-            for package in group {
-                all_fixed_packages.insert(package.clone());
-            }
-        }
-
-        for group in &linked_dependencies {
-            for package in group {
-                if all_fixed_packages.contains(package) {
-                    return Err(SampoError::Config(format!(
-                        "Package '{}' cannot appear in both packages.fixed and packages.linked",
-                        package
-                    )));
-                }
-            }
-        }
-
         let git_table = value.get("git").and_then(|v| v.as_table());
 
         let git_default_branch = git_table
@@ -451,7 +431,7 @@ fn parse_groups(packages: Option<&toml::Table>, key: &str) -> Result<Vec<Vec<Str
         return Err(SampoError::Config(message));
     }
 
-    let groups: Vec<Vec<String>> = outer
+    Ok(outer
         .iter()
         .filter_map(|inner| inner.as_array())
         .map(|inner| {
@@ -461,18 +441,7 @@ fn parse_groups(packages: Option<&toml::Table>, key: &str) -> Result<Vec<Vec<Str
                 .map(|s| s.to_string())
                 .collect()
         })
-        .collect();
-
-    let mut seen = FxHashSet::default();
-    for package in groups.iter().flatten() {
-        if !seen.insert(package) {
-            return Err(SampoError::Config(format!(
-                "Package '{package}' appears in multiple {key} dependency groups. Each package can only belong to one group."
-            )));
-        }
-    }
-
-    Ok(groups)
+        .collect())
 }
 
 #[cfg(test)]
@@ -840,22 +809,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlapping_groups() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
-        fs::write(
-            temp.path().join(".sampo/config.toml"),
-            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\n",
-        )
-        .unwrap();
-
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(error_msg.contains("Package 'pkg-b' appears in multiple fixed dependency groups"));
-    }
-
-    #[test]
     fn reads_linked_dependencies() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
@@ -904,39 +857,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlapping_linked_groups() {
+    fn allows_overlapping_groups() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
         fs::write(
             temp.path().join(".sampo/config.toml"),
-            "[packages]\nlinked = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\n",
+            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"], [\"pkg-b\", \"pkg-c\"]]\nlinked = [[\"pkg-b\", \"pkg-d\"], [\"pkg-d\", \"pkg-e\"]]\n",
         )
         .unwrap();
 
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(error_msg.contains("Package 'pkg-b' appears in multiple linked dependency groups"));
-    }
-
-    #[test]
-    fn rejects_packages_in_both_fixed_and_linked() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
-        fs::write(
-            temp.path().join(".sampo/config.toml"),
-            "[packages]\nfixed = [[\"pkg-a\", \"pkg-b\"]]\nlinked = [[\"pkg-b\", \"pkg-c\"]]\n",
-        )
-        .unwrap();
-
-        let result = Config::load(temp.path());
-        assert!(result.is_err());
-        let error_msg = format!("{}", result.unwrap_err());
-        assert!(
-            error_msg.contains(
-                "Package 'pkg-b' cannot appear in both packages.fixed and packages.linked"
-            )
-        );
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(config.fixed_dependencies.len(), 2);
+        assert_eq!(config.linked_dependencies.len(), 2);
     }
 
     #[test]
