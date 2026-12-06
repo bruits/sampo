@@ -1,4 +1,4 @@
-use crate::adapters::{format_command_display, has_flag};
+use crate::adapters::{has_flag, normalize_path, run_logged};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
 use crate::types::{PackageInfo, PackageKind};
@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::{compute_requirement, normalize_path};
+use super::compute_requirement;
 use tree_sitter::{Language, Node, Parser, Tree};
 
 const MIX_MANIFEST: &str = "mix.exs";
@@ -214,20 +214,12 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
         cmd.arg("--yes");
     }
 
-    if !extra_args.is_empty() {
-        cmd.args(extra_args);
-    }
+    cmd.args(extra_args);
 
-    println!("Running: {}", format_command_display(&cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish(
-                "mix not found in PATH; ensure mix is installed to publish packages".to_string(),
-            )
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(&mut cmd, || {
+        SampoError::Publish(
+            "mix not found in PATH; ensure mix is installed to publish packages".to_string(),
+        )
     })?;
     if !status.success() {
         return Err(SampoError::Publish(format!(
@@ -257,16 +249,10 @@ pub(super) fn regenerate_lockfile(workspace_root: &Path) -> Result<()> {
     cmd.arg("deps.get");
     cmd.current_dir(workspace_root);
 
-    println!("Running: {}", format_command_display(&cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Release(
-                "mix command not found; install Elixir to regenerate mix.lock".to_string(),
-            )
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(&mut cmd, || {
+        SampoError::Release(
+            "mix command not found; install Elixir to regenerate mix.lock".to_string(),
+        )
     })?;
 
     if !status.success() {

@@ -1,5 +1,5 @@
 use crate::adapters::scan::{LazyScan, ScanIndex};
-use crate::adapters::{format_command_display, has_flag};
+use crate::adapters::{has_flag, run_logged};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::process::command;
 use crate::types::{PackageInfo, PackageKind};
@@ -197,18 +197,12 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
     cmd.current_dir(app_root);
     cmd.args(publish_args(dry_run, extra_args));
 
-    println!("Running: {}", format_command_display(&cmd));
-
-    let status = cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish(
-                "rebar3 not found in PATH; ensure rebar3 (with the rebar3_hex plugin) is \
-                 installed to publish packages"
-                    .to_string(),
-            )
-        } else {
-            SampoError::Io(err)
-        }
+    let status = run_logged(&mut cmd, || {
+        SampoError::Publish(
+            "rebar3 not found in PATH; ensure rebar3 (with the rebar3_hex plugin) is \
+             installed to publish packages"
+                .to_string(),
+        )
     })?;
 
     if !status.success() {

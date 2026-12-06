@@ -1060,24 +1060,6 @@ fn try_update_dependency_spec_handles_all_operators_on_violation() {
 }
 
 #[test]
-fn normalize_path_collapses_segments() {
-    let input = Path::new("/a/b/../c/./d");
-    let expected = PathBuf::from("/a/c/d");
-    assert_eq!(normalize_path(input), expected);
-}
-
-#[test]
-fn normalize_path_prevents_escaping_root() {
-    let input = Path::new("/a/../..");
-    let expected = PathBuf::from("/");
-    assert_eq!(normalize_path(input), expected);
-
-    let input = Path::new("a/../..");
-    let expected = PathBuf::from("");
-    assert_eq!(normalize_path(input), expected);
-}
-
-#[test]
 fn can_discover_checks_for_pyproject_toml() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

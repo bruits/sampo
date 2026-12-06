@@ -1,3 +1,4 @@
+use crate::adapters::registry::Registry;
 use crate::adapters::require_on_path;
 use crate::adapters::scan::LazyScan;
 use crate::errors::{Result, SampoError, WorkspaceError};
@@ -5,10 +6,8 @@ use crate::types::PackageInfo;
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 mod gleam;
 mod mix;
@@ -17,9 +16,7 @@ mod rebar3;
 const HEX_API_BASE: &str = "https://hex.pm/api";
 const GLEAM_MANIFEST: &str = "gleam.toml";
 // Hex public docs specify 100 anonymous requests per minute -> https://hexpm.docs.apiary.io/#introduction/rate-limiting
-const HEX_RATE_LIMIT: Duration = Duration::from_millis(600);
-
-static HEX_LAST_CALL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static REGISTRY: Registry = Registry::new("Hex", Duration::from_millis(600));
 
 /// Stateless adapter for Hex/Mix workspaces.
 pub(super) struct HexAdapter;
@@ -113,16 +110,10 @@ impl HexAdapter {
         });
         let api_key = hex_api_key();
 
-        let client = Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(crate::USER_AGENT)
-            .build()
-            .map_err(|e| {
-                SampoError::Publish(format!("failed to build HTTP client for Hex: {}", e))
-            })?;
+        let client = REGISTRY.client()?;
 
         let url = registry_url(organization.as_deref(), name, version);
-        enforce_hex_rate_limit();
+        REGISTRY.throttle();
         let response = version_check_request(&client, &url, api_key.as_deref())
             .send()
             .map_err(|e| {
@@ -154,18 +145,6 @@ impl HexAdapter {
                 }
                 _ => Ok(false),
             },
-            StatusCode::TOO_MANY_REQUESTS => {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .map(|value| format!(" Retry-After: {}", value))
-                    .unwrap_or_default();
-                Err(SampoError::Publish(format!(
-                    "Hex registry returned 429 Too Many Requests for '{}@{}'.{}",
-                    name, version, retry_after
-                )))
-            }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 // With a key present the request was authenticated and still rejected, so the
                 // key — not its absence — is the likely cause.
@@ -179,20 +158,7 @@ impl HexAdapter {
                     status_code, name, version, detail
                 )))
             }
-            other => {
-                let body = response.text().unwrap_or_default();
-                let snippet: String = body.trim().chars().take(300).collect();
-                let snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
-                let body_part = if snippet.is_empty() {
-                    String::new()
-                } else {
-                    format!(" body=\"{}\"", snippet)
-                };
-                Err(SampoError::Publish(format!(
-                    "Hex registry returned {} for '{}@{}'{}",
-                    other, name, version, body_part
-                )))
-            }
+            _ => Err(REGISTRY.status_error(response, name, version)),
         }
     }
 
@@ -501,42 +467,6 @@ fn satisfies_pessimistic(version_str: &str, version: (u64, u64, u64)) -> Option<
     }
 }
 
-pub(super) fn publish_dry_run(
-    packages: &[(&PackageInfo, &Path)],
-    extra_args: &[String],
-) -> Result<Vec<String>> {
-    for (package, manifest) in packages {
-        HexAdapter
-            .publish(manifest, true, extra_args)
-            .map_err(|err| match err {
-                SampoError::Publish(message) => SampoError::Publish(format!(
-                    "Dry-run publish failed for {}: {}",
-                    package.display_name(true),
-                    message
-                )),
-                other => other,
-            })?;
-    }
-
-    Ok(Vec::new())
-}
-
-fn enforce_hex_rate_limit() {
-    let lock = HEX_LAST_CALL.get_or_init(|| Mutex::new(None));
-    let mut guard = match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let now = Instant::now();
-    if let Some(last_call) = *guard {
-        let elapsed = now.saturating_duration_since(last_call);
-        if elapsed < HEX_RATE_LIMIT {
-            thread::sleep(HEX_RATE_LIMIT - elapsed);
-        }
-    }
-    *guard = Some(now);
-}
-
 /// Update a Hex manifest with a new package version and refreshed dependency requirements.
 pub fn update_manifest_versions(
     manifest_path: &Path,
@@ -602,27 +532,6 @@ fn is_single_version_token(candidate: &str) -> bool {
         && candidate
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
-}
-
-/// Resolve `.` and `..` components without touching the filesystem, so package
-/// directories compare equal regardless of how their path was spelled.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(component),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

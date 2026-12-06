@@ -1,5 +1,5 @@
-use crate::adapters::format_command_display;
 use crate::adapters::scan::{LazyScan, ScanIndex};
+use crate::adapters::{normalize_path, run_logged};
 use crate::errors::{Result, SampoError, WorkspaceError};
 use crate::types::{PackageInfo, PackageKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -395,14 +395,8 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
         .args(["build", "--out-dir", "dist"])
         .current_dir(manifest_dir);
 
-    println!("Running: {}", format_command_display(&build_cmd));
-
-    let build_status = build_cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish("uv not found in PATH; install uv to build packages".to_string())
-        } else {
-            SampoError::Io(err)
-        }
+    let build_status = run_logged(&mut build_cmd, || {
+        SampoError::Publish("uv not found in PATH; install uv to build packages".to_string())
     })?;
 
     if !build_status.success() {
@@ -430,18 +424,10 @@ pub(super) fn publish(manifest_path: &Path, dry_run: bool, extra_args: &[String]
         publish_cmd.arg("--index").arg(index);
     }
 
-    if !extra_args.is_empty() {
-        publish_cmd.args(extra_args);
-    }
+    publish_cmd.args(extra_args);
 
-    println!("Running: {}", format_command_display(&publish_cmd));
-
-    let publish_status = publish_cmd.status().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            SampoError::Publish("uv not found in PATH; install uv to publish packages".to_string())
-        } else {
-            SampoError::Io(err)
-        }
+    let publish_status = run_logged(&mut publish_cmd, || {
+        SampoError::Publish("uv not found in PATH; install uv to publish packages".to_string())
     })?;
 
     if !publish_status.success() {
@@ -500,16 +486,10 @@ pub(super) fn regenerate_lockfile(workspace_root: &Path) -> Result<()> {
         let mut cmd = Command::new("uv");
         cmd.arg("lock").current_dir(&dir);
 
-        println!("Running: {}", format_command_display(&cmd));
-
-        let status = cmd.status().map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                SampoError::Release(
-                    "uv not found in PATH; install uv to regenerate uv.lock".to_string(),
-                )
-            } else {
-                SampoError::Io(err)
-            }
+        let status = run_logged(&mut cmd, || {
+            SampoError::Release(
+                "uv not found in PATH; install uv to regenerate uv.lock".to_string(),
+            )
         })?;
 
         if !status.success() {
@@ -1100,25 +1080,6 @@ fn normalize_package_name(name: &str) -> String {
     }
 
     result
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    Some(Component::RootDir | Component::Prefix(_))
-                ) {
-                    out.pop();
-                }
-            }
-            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => out.push(component),
-        }
-    }
-    out
 }
 
 pub(super) fn find_dependency_constraint(source: &str, dep_name: &str) -> Result<Option<String>> {
