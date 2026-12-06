@@ -12,8 +12,9 @@ use sampo_core::{
     filters::filter_members,
     render_changeset_markdown, render_changeset_markdown_with_tags,
     types::{PackageSpecifier, SpecResolution, format_ambiguity_options},
+    validate_mirrors,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -23,10 +24,14 @@ pub fn run(args: &AddArgs) -> Result<()> {
     let workspace = discover_workspace(&cwd)?;
     let include_kind = workspace.has_multiple_package_kinds();
     let config = Config::load(&workspace.root).unwrap_or_default();
+    let mirrors = validate_mirrors(&workspace, &config)?;
     let visible = filter_members(&workspace, &config)
         .unwrap_or_else(|_| workspace.members.iter().collect::<Vec<_>>());
     let mut available_packages = Vec::new();
-    for info in visible {
+    for info in visible
+        .into_iter()
+        .filter(|info| !mirrors.contains_key(info.canonical_identifier()))
+    {
         let label = format_package_label(&info.name, info.kind, include_kind);
         let spec = PackageSpecifier {
             kind: Some(info.kind),
@@ -79,7 +84,7 @@ pub fn run(args: &AddArgs) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?
         }
     } else {
-        let specs = resolve_cli_packages(Some(&workspace), &args.package)?;
+        let specs = resolve_cli_packages(Some(&workspace), &args.package, &mirrors)?;
         let labels: Vec<String> = specs
             .iter()
             .map(|spec| package_display_label(spec, include_kind))
@@ -321,6 +326,7 @@ fn package_display_label(spec: &PackageSpecifier, include_kind: bool) -> String 
 fn resolve_cli_packages(
     workspace: Option<&Workspace>,
     inputs: &[String],
+    mirrors: &BTreeMap<String, String>,
 ) -> Result<Vec<PackageSpecifier>> {
     let mut resolved = Vec::new();
     for raw in inputs {
@@ -331,6 +337,12 @@ fn resolve_cli_packages(
         if let Some(ws) = workspace {
             match ws.resolve_specifier(&spec) {
                 SpecResolution::Match(info) => {
+                    if let Some(parent) = mirrors.get(info.canonical_identifier()) {
+                        return Err(SampoError::InvalidData(format!(
+                            "Package '{}' mirrors '{parent}'. Name '{parent}' instead.",
+                            info.canonical_identifier()
+                        )));
+                    }
                     resolved.push(PackageSpecifier {
                         kind: Some(info.kind),
                         name: info.name.clone(),
@@ -463,6 +475,24 @@ mod tests {
     }
 
     #[test]
+    fn cli_packages_refuse_a_mirror() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(
+            temp.path().join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let workspace = discover_workspace(temp.path()).unwrap();
+        let mirrors = BTreeMap::from([("npm/@acme/a".to_string(), "cargo/a".to_string())]);
+
+        let err =
+            resolve_cli_packages(Some(&workspace), &["@acme/a".to_string()], &mirrors).unwrap_err();
+
+        assert!(err.to_string().contains("mirrors 'cargo/a'"), "{err}");
+    }
+
+    #[test]
     fn cli_packages_read_scoped_npm_names_without_the_ecosystem_prefix() {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir_all(temp.path().join(".sampo")).unwrap();
@@ -473,7 +503,9 @@ mod tests {
         .unwrap();
         let workspace = discover_workspace(temp.path()).unwrap();
 
-        let specs = resolve_cli_packages(Some(&workspace), &["@acme/a".to_string()]).unwrap();
+        let specs =
+            resolve_cli_packages(Some(&workspace), &["@acme/a".to_string()], &BTreeMap::new())
+                .unwrap();
 
         assert_eq!(specs, [PackageSpecifier::parse("npm/@acme/a").unwrap()]);
     }

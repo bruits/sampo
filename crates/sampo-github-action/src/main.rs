@@ -7,9 +7,11 @@ use crate::error::{ActionError, Result};
 use crate::sampo::ReleasePlan;
 use glob::glob;
 use sampo_core::errors::SampoError;
+use sampo_core::types::PackageKind;
 use sampo_core::workspace::discover_workspace;
 use sampo_core::{
     Config as SampoConfig, PublishExtraArgs, current_branch, header_matches_release_version,
+    mirror_parents,
 };
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -868,10 +870,17 @@ fn push_tags_and_create_releases(
 ) -> Vec<String> {
     let mut failures = Vec::new();
     let config = SampoConfig::load(workspace).ok();
+    let owners = config
+        .as_ref()
+        .map(|cfg| tag_owners(workspace, cfg))
+        .unwrap_or_default();
     let gets_release = |tag: &String| {
         github_options
             .create_github_release
             .matches_tag(tag, config.as_ref())
+            && !config
+                .as_ref()
+                .is_some_and(|cfg| is_mirror_tag(tag, cfg, &owners))
     };
 
     if dry_run {
@@ -1065,6 +1074,34 @@ fn build_release_body_from_changelog(workspace: &Path, tag: &str) -> Option<Stri
 
     let changelog = crate_dir.join("CHANGELOG.md");
     extract_changelog_section(&changelog, &version)
+}
+
+fn tag_owners(workspace: &Path, config: &SampoConfig) -> Vec<(PackageKind, String, bool)> {
+    let Ok(ws) = discover_workspace(workspace) else {
+        return Vec::new();
+    };
+    let Ok(parents) = mirror_parents(&ws, config) else {
+        return Vec::new();
+    };
+    ws.members
+        .iter()
+        .map(|info| {
+            let is_mirror = parents.contains_key(info.canonical_identifier());
+            (info.kind, info.name.clone(), is_mirror)
+        })
+        .collect()
+}
+
+/// A tag template without the ecosystem can give a mirror its parent's tag, so a tag
+/// counts as a mirror's only when every package building it is a mirror.
+fn is_mirror_tag(tag: &str, config: &SampoConfig, owners: &[(PackageKind, String, bool)]) -> bool {
+    config.parse_tag(tag).is_some_and(|(_, version)| {
+        let mut builders = owners
+            .iter()
+            .filter(|(kind, name, _)| config.build_tag_name(*kind, name, &version) == tag)
+            .peekable();
+        builders.peek().is_some() && builders.all(|(_, _, is_mirror)| *is_mirror)
+    })
 }
 
 /// Parse a tag through the configured templates (or the default templates
@@ -1278,6 +1315,21 @@ fn render_asset_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_tags_are_told_apart_from_their_parent_tags() {
+        let config = SampoConfig::default();
+        let owners = [
+            (PackageKind::Cargo, "cli".to_string(), false),
+            (PackageKind::Npm, "@acme/cli-linux".to_string(), true),
+            (PackageKind::Npm, "cli".to_string(), true),
+        ];
+
+        let mirror_tag = config.build_tag_name(PackageKind::Npm, "@acme/cli-linux", "1.2.0");
+        let parent_tag = config.build_tag_name(PackageKind::Cargo, "cli", "1.2.0");
+        assert!(is_mirror_tag(&mirror_tag, &config, &owners));
+        assert!(!is_mirror_tag(&parent_tag, &config, &owners));
+    }
 
     fn tag_is_prerelease(tag: &str) -> bool {
         tag_is_prerelease_with_config(tag, None)

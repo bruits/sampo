@@ -4515,6 +4515,154 @@ end
     }
 
     #[test]
+    fn mirror_takes_its_parent_version_and_changelog_section() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.0.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.add_crate("core", "1.0.0");
+        workspace.add_dependency("cli", "core", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+        workspace.add_changeset(&["core"], Bump::Major, "feat: core");
+        workspace.add_changeset(&["cli"], Bump::Minor, "feat: cli");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        workspace.assert_crate_version("cli", "1.1.0");
+        workspace.assert_crate_version("bin", "1.1.0");
+        let cli = workspace.read_changelog("cli");
+        let bin = workspace.read_changelog("bin");
+        assert_eq!(bin.replacen("# bin", "# cli", 1), cli);
+        assert!(bin.contains("- feat: cli"), "{bin}");
+        assert!(bin.contains("Updated dependencies"), "{bin}");
+    }
+
+    #[test]
+    fn mirror_follows_its_parent_into_and_out_of_prerelease() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.0.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+
+        let err = enter_prerelease(&workspace.root, &[String::from("bin")], "alpha").unwrap_err();
+        assert!(err.to_string().contains("mirrors 'cargo/cli'"), "{err}");
+
+        enter_prerelease(&workspace.root, &[String::from("cli")], "alpha").unwrap();
+        workspace.assert_crate_version("bin", "1.0.0-alpha");
+        workspace.add_changeset(&["cli"], Bump::Minor, "feat: cli");
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+        workspace.assert_crate_version("cli", "1.1.0-alpha");
+        workspace.assert_crate_version("bin", "1.1.0-alpha");
+
+        // The parent bumps its counter, while a package it only pulls along would start
+        // a new base: the mirror must take the parent's version, not its own plan.
+        workspace.add_changeset(&["cli"], Bump::Patch, "fix: cli");
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+        workspace.assert_crate_version("cli", "1.1.0-alpha.1");
+        workspace.assert_crate_version("bin", "1.1.0-alpha.1");
+
+        run_stabilize_release(&workspace.root, false).unwrap();
+        workspace.assert_crate_version("cli", "1.1.0");
+        workspace.assert_crate_version("bin", "1.1.0");
+
+        enter_prerelease(&workspace.root, &[String::from("cli")], "beta").unwrap();
+        exit_prerelease(&workspace.root, &[String::from("cli")]).unwrap();
+        workspace.assert_crate_version("bin", "1.1.0");
+    }
+
+    #[test]
+    fn parent_released_by_its_mirror_explains_why() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.0.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.add_crate("core", "1.0.0");
+        workspace.add_dependency("bin", "core", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+        workspace.add_changeset(&["core"], Bump::Minor, "feat: core");
+
+        workspace
+            .run_release(false)
+            .expect("release should succeed");
+
+        workspace.assert_crate_version("cli", "1.0.1");
+        workspace.assert_crate_version("bin", "1.0.1");
+        for name in ["cli", "bin"] {
+            workspace.assert_changelog_contains(
+                name,
+                "Bumped to stay aligned with the packages it shares a version with",
+            );
+        }
+    }
+
+    #[test]
+    fn mirrored_config_the_workspace_cannot_honour_is_refused_before_any_write() {
+        for (bin_version, packages, expected) in [
+            (
+                "1.0.1",
+                "mirrored = [[\"cargo/cli\", \"cargo/bin\"]]",
+                "'cargo/bin' is at 1.0.1, but it mirrors 'cargo/cli' at 1.0.0",
+            ),
+            (
+                "1.0.0",
+                "mirrored = [[\"cargo/cli\", \"cargo/bin\"], [\"cargo/other\", \"cargo/bin\"]]",
+                "'cargo/bin' already mirrors 'cargo/cli'",
+            ),
+            (
+                "1.0.0",
+                "mirrored = [[\"cargo/cli\", \"cargo/other\"], [\"cargo/other\", \"cargo/bin\"]]",
+                "'cargo/other' is a parent",
+            ),
+            (
+                "1.0.0",
+                "mirrored = [[\"cargo/cli\"]]",
+                "list a parent, then at least one mirror",
+            ),
+            (
+                "1.0.0",
+                "ignore = [\"bin\"]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]",
+                "'cargo/bin' is ignored",
+            ),
+        ] {
+            let mut workspace = TestWorkspace::new();
+            workspace.add_crate("cli", "1.0.0");
+            workspace.add_crate("bin", bin_version);
+            workspace.add_crate("other", "1.0.0");
+            workspace.set_config(&format!("[packages]\n{packages}\n"));
+            workspace.add_changeset(&["cli"], Bump::Minor, "feat: cli");
+            let files_before_release = workspace.file_contents();
+
+            let err = workspace.run_release(false).unwrap_err();
+
+            assert!(err.to_string().contains(expected), "{packages}: {err}");
+            assert_eq!(workspace.file_contents(), files_before_release);
+        }
+    }
+
+    #[test]
+    fn changeset_naming_a_mirror_is_refused_before_any_write() {
+        let mut workspace = TestWorkspace::new();
+        workspace.add_crate("cli", "1.0.0");
+        workspace.add_crate("bin", "1.0.0");
+        workspace.set_config("[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n");
+        workspace.add_changeset(&["bin"], Bump::Patch, "fix: bin");
+        let files_before_release = workspace.file_contents();
+
+        let err = workspace.run_release(false).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("names 'cargo/bin', which mirrors 'cargo/cli'"),
+            "{err}"
+        );
+        assert_eq!(workspace.file_contents(), files_before_release);
+    }
+
+    #[test]
     fn linked_group_is_not_named_for_a_patch_its_fixed_group_gave() {
         // `p` only follows `q`'s cascade patch through its fixed group: a linked group
         // never releases a package, so its linked partner's patch is not the cause.

@@ -8,7 +8,7 @@ use sampo_core::{
     AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, PublishExtraArgs,
     PublishOutput, detect_all_dependency_explanations, detect_github_repo_slug_with_config,
     discover_workspace, enrich_changeset_message, filter_prerelease_entries,
-    get_commit_hash_for_path, load_changesets, run_publish as core_publish,
+    get_commit_hash_for_path, load_changesets, mirror_parents, run_publish as core_publish,
     run_release as core_release, run_stabilize_release as core_stabilize_release,
 };
 use std::collections::BTreeMap;
@@ -256,7 +256,12 @@ pub fn build_release_pr_body(
     let mut bump_only: Vec<String> = Vec::new();
 
     // Deterministic crate order by name
-    let mut crate_ids: Vec<_> = releases.keys().cloned().collect();
+    let mirrors = mirror_parents(&ws, config)?;
+    let mut crate_ids: Vec<_> = releases
+        .keys()
+        .filter(|identifier| !mirrors.contains_key(*identifier))
+        .cloned()
+        .collect();
     crate_ids.sort();
     for identifier in crate_ids {
         let (fallback_name, old_version, new_version) = &releases[&identifier];
@@ -610,6 +615,48 @@ mod tests {
         assert!(pr_body.contains("breaking: b breaking change"));
         // Fixed dependency should show dependency update too
         assert!(pr_body.contains("Updated dependencies: b@2.0.0"));
+    }
+
+    #[test]
+    fn test_mirrors_are_left_out_of_pr_body() {
+        let _branch = EnvVarGuard::set_branch("main");
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=[\"crates/*\"]\n",
+        )
+        .unwrap();
+        for name in ["cli", "bin"] {
+            let dir = root.join("crates").join(name);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname=\"{name}\"\nversion=\"1.0.0\"\n"),
+            )
+            .unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+        }
+        fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
+        fs::write(
+            root.join(".sampo/config.toml"),
+            "[packages]\nmirrored = [[\"cargo/cli\", \"cargo/bin\"]]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".sampo/changesets/cli.md"),
+            "---\ncli: minor\n---\n\nfeat: cli feature\n",
+        )
+        .unwrap();
+
+        let plan = capture_release_plan(root).unwrap();
+        assert!(plan.releases.contains_key("cargo/bin"));
+        let config = Config::load(root).unwrap();
+        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+
+        assert!(pr_body.contains("## cli 1.0.0 -> 1.1.0"), "{pr_body}");
+        assert!(!pr_body.contains("bin"), "{pr_body}");
     }
 
     #[test]
