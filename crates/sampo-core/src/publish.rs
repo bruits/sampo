@@ -110,15 +110,7 @@ pub fn run_publish(
             continue;
         }
 
-        let adapter = match c.kind {
-            crate::types::PackageKind::Cargo => PackageAdapter::Cargo,
-            crate::types::PackageKind::Npm => PackageAdapter::Npm,
-            crate::types::PackageKind::Hex => PackageAdapter::Hex,
-            crate::types::PackageKind::PyPI => PackageAdapter::PyPI,
-            crate::types::PackageKind::Packagist => PackageAdapter::Packagist,
-            crate::types::PackageKind::Maven => PackageAdapter::Maven,
-            crate::types::PackageKind::RubyGems => PackageAdapter::RubyGems,
-        };
+        let adapter = PackageAdapter::from_kind(c.kind);
 
         let manifest = adapter.manifest_path(&c.path);
         if !adapter.is_publishable(&manifest)? {

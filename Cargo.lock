@@ -2158,7 +2158,6 @@ dependencies = [
  "dirs",
  "rand",
  "reqwest",
- "rustc-hash",
  "sampo-core",
  "self_update",
  "semver",
@@ -2216,7 +2215,6 @@ version = "0.4.17"
 dependencies = [
  "axum",
  "hmac",
- "http",
  "jsonwebtoken",
  "octocrab",
  "reqwest",

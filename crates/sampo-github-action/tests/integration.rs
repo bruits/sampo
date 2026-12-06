@@ -2,50 +2,11 @@ use rustc_hash::FxHashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 use tempfile::TempDir;
-
-/// Build the sampo-github-action binary and return its path
-fn get_action_binary() -> &'static Path {
-    static BINARY: OnceLock<PathBuf> = OnceLock::new();
-
-    BINARY
-        .get_or_init(|| {
-            let crate_dir = std::env::var("CARGO_MANIFEST_DIR")
-                .expect("CARGO_MANIFEST_DIR should be set during tests");
-            let workspace_root = std::path::Path::new(&crate_dir)
-                .parent()
-                .and_then(|p| p.parent())
-                .expect("Expected to find workspace root")
-                .to_path_buf();
-
-            let output = Command::new("cargo")
-                .args(["build", "--bin", "sampo-github-action"])
-                .current_dir(&workspace_root)
-                .output()
-                .expect("Failed to build sampo-github-action");
-
-            if !output.status.success() {
-                panic!(
-                    "Failed to build binary: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-
-            let full_path = workspace_root.join("target/debug/sampo-github-action");
-            if !full_path.exists() {
-                panic!("Binary not found at expected path: {}", full_path.display());
-            }
-
-            full_path
-        })
-        .as_path()
-}
 
 /// Run the action binary with environment variables
 fn run_action(args: &[&str], env_vars: &FxHashMap<String, String>, working_dir: &Path) -> Output {
-    let binary = get_action_binary();
-    let mut cmd = Command::new(binary);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sampo-github-action"));
     cmd.args(args).current_dir(working_dir);
 
     // Clear the environment and only set our specified variables
@@ -127,13 +88,6 @@ impl WorkspaceBuilder {
         }
     }
 
-    #[allow(dead_code)]
-    fn crate_name(mut self, name: &str) -> Self {
-        self.crate_name = name.to_string();
-        self
-    }
-
-    #[allow(dead_code)]
     fn crate_version(mut self, version: &str) -> Self {
         self.crate_version = version.to_string();
         self
@@ -1301,14 +1255,12 @@ fn test_auto_mode_detects_changesets() {
         output_file.to_string_lossy().to_string(),
     );
     env_vars.insert("INPUT_COMMAND".to_string(), "auto".to_string());
-    env_vars.insert("INPUT_DRY_RUN".to_string(), "true".to_string());
     env_vars.insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
 
     let output = run_action(&[], &env_vars, ws.path());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // In dry-run mode, auto should detect changesets and show planned releases
     assert!(
         stdout.contains("Detected") && stdout.contains("pending release package"),
         "Expected auto mode to announce pending releases, got stdout: {}",
@@ -1319,6 +1271,83 @@ fn test_auto_mode_detects_changesets() {
         !output.status.success(),
         "Auto mode with changesets should fail without GitHub setup to avoid false positives"
     );
+}
+
+/// Runs `auto` as a dry run against a bare origin and a GitHub API that records its requests.
+fn dry_run_auto(ws: &TestWorkspace) -> (Output, String, Vec<String>) {
+    git(ws.path(), &["branch", "-M", "main"]);
+    let remote = add_bare_origin(ws);
+    git(ws.path(), &["push", "origin", "main"]);
+    let (api_url, requests) = serve_github(None, "201 Created");
+
+    let output_file = ws.file_path("github_output");
+    let mut env_vars = FxHashMap::default();
+    env_vars.insert(
+        "GITHUB_WORKSPACE".to_string(),
+        ws.path().to_string_lossy().to_string(),
+    );
+    env_vars.insert(
+        "GITHUB_OUTPUT".to_string(),
+        output_file.to_string_lossy().to_string(),
+    );
+    env_vars.insert("INPUT_COMMAND".to_string(), "auto".to_string());
+    env_vars.insert("INPUT_DRY_RUN".to_string(), "true".to_string());
+    env_vars.insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
+    env_vars.insert("GITHUB_REPOSITORY".to_string(), "owner/repo".to_string());
+    env_vars.insert("GITHUB_TOKEN".to_string(), "token".to_string());
+    env_vars.insert("GITHUB_API_URL".to_string(), api_url);
+
+    let output = run_action(&[], &env_vars, ws.path());
+    assert_success(&output);
+    let outputs = parse_outputs(&output_file);
+    assert_eq!(outputs.get("released").map(String::as_str), Some("false"));
+
+    let branches = Command::new("git")
+        .args(["branch", "--format=%(refname:short)"])
+        .current_dir(remote.path())
+        .output()
+        .expect("failed to list the origin's branches");
+    let branches = String::from_utf8_lossy(&branches.stdout).trim().to_string();
+    let requests = requests.lock().unwrap().clone();
+    (output, branches, requests)
+}
+
+#[test]
+fn test_auto_dry_run_prepares_no_release_pr() {
+    let ws = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&ws);
+
+    let (output, branches, requests) = dry_run_auto(&ws);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("foo"), "the plan is shown, got: {stdout}");
+    assert_eq!(branches, "main", "a dry run must push no branch");
+    assert!(requests.is_empty(), "a dry run must not call GitHub");
+    assert!(ws.exists(".sampo/changesets/add-feature.md"));
+    assert!(ws.read_file("crates/foo/Cargo.toml").contains("0.1.0"));
+}
+
+#[test]
+fn test_auto_dry_run_prepares_no_stabilize_pr() {
+    let ws = TestWorkspace::new();
+    // Before the workspace is built, so the initial commit holds it.
+    ws.write_file(
+        ".sampo/prerelease/add-feature.md",
+        "---\nfoo: minor\n---\n\n- add feature\n",
+    );
+    WorkspaceBuilder::new()
+        .crate_version("0.2.0-alpha.1")
+        .with_git()
+        .build(&ws);
+
+    let (_, branches, requests) = dry_run_auto(&ws);
+
+    assert_eq!(branches, "main", "a dry run must push no branch");
+    assert!(requests.is_empty(), "a dry run must not call GitHub");
+    assert!(ws.exists(".sampo/prerelease/add-feature.md"));
 }
 
 #[test]

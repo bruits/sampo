@@ -15,15 +15,7 @@ use std::collections::BTreeSet;
 pub fn should_ignore_package(cfg: &Config, ws: &Workspace, info: &PackageInfo) -> Result<bool> {
     // 1) ignore_unpublished
     if cfg.ignore_unpublished {
-        let adapter = match info.kind {
-            crate::types::PackageKind::Cargo => PackageAdapter::Cargo,
-            crate::types::PackageKind::Npm => PackageAdapter::Npm,
-            crate::types::PackageKind::Hex => PackageAdapter::Hex,
-            crate::types::PackageKind::PyPI => PackageAdapter::PyPI,
-            crate::types::PackageKind::Packagist => PackageAdapter::Packagist,
-            crate::types::PackageKind::Maven => PackageAdapter::Maven,
-            crate::types::PackageKind::RubyGems => PackageAdapter::RubyGems,
-        };
+        let adapter = PackageAdapter::from_kind(info.kind);
         let manifest = adapter.manifest_path(&info.path);
         if !adapter.is_publishable(&manifest)? {
             return Ok(true);

@@ -180,32 +180,36 @@ pub fn build_release_pr_body(
         .or_else(|| std::env::var("GH_TOKEN").ok());
 
     for cs in &changesets {
+        let mut enriched: Option<String> = None;
         for (pkg_spec, bump, tag) in &cs.entries {
             let identifier = resolve_specifier_identifier(&ws, pkg_spec)?;
             if releases.contains_key(&identifier) {
-                // A pre-release moved preserved changesets, so look them up where they were added.
-                let added_at = changesets_dir.join(cs.path.file_name().unwrap_or_default());
-                let commit_hash = get_commit_hash_for_path(workspace, &added_at);
-                let enriched = if let Some(hash) = commit_hash {
-                    // This branch is rewritten on every push, so crediting someone
-                    // must not subscribe them to it.
-                    enrich_changeset_message(
-                        &cs.message,
-                        &hash,
-                        workspace,
-                        repo_slug.as_deref(),
-                        github_token.as_deref(),
-                        config.changelog_show_commit_hash,
-                        config
-                            .changelog_show_acknowledgments
-                            .then_some(Acknowledgments {
-                                style: AcknowledgmentStyle::Link,
-                                excluded: &config.changelog_exclude_acknowledgments,
-                            }),
-                    )
-                } else {
-                    cs.message.clone()
-                };
+                let message = enriched
+                    .get_or_insert_with(|| {
+                        // A pre-release moved preserved changesets, so look them up where
+                        // they were added.
+                        let added_at = changesets_dir.join(cs.path.file_name().unwrap_or_default());
+                        match get_commit_hash_for_path(workspace, &added_at) {
+                            // This branch is rewritten on every push, so crediting someone
+                            // must not subscribe them to it.
+                            Some(hash) => enrich_changeset_message(
+                                &cs.message,
+                                &hash,
+                                workspace,
+                                repo_slug.as_deref(),
+                                github_token.as_deref(),
+                                config.changelog_show_commit_hash,
+                                config
+                                    .changelog_show_acknowledgments
+                                    .then_some(Acknowledgments {
+                                        style: AcknowledgmentStyle::Link,
+                                        excluded: &config.changelog_exclude_acknowledgments,
+                                    }),
+                            ),
+                            None => cs.message.clone(),
+                        }
+                    })
+                    .clone();
                 let category = if let Some(t) = tag {
                     ChangelogCategory::Tag(t.clone())
                 } else {
@@ -214,7 +218,7 @@ pub fn build_release_pr_body(
                 messages_by_pkg
                     .entry(identifier)
                     .or_default()
-                    .push((enriched, category));
+                    .push((message, category));
             }
         }
     }

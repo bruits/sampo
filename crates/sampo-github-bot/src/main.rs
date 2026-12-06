@@ -65,7 +65,6 @@ async fn main() -> Result<()> {
     // when the binary was built with none or two of them.
     create_jwt(app_id, &private_key).expect("GITHUB_PRIVATE_KEY cannot sign a GitHub App JWT");
 
-    // Create octocrab instance (we'll update it per-request with installation tokens)
     let app_state = AppState {
         webhook_secret: Arc::new(secret),
         app_id,
@@ -115,7 +114,6 @@ async fn webhook(
         Err(e) => return Err((StatusCode::BAD_REQUEST, format!("invalid body: {e}"))),
     };
 
-    // Verify signature if header present; GitHub apps sign all webhooks
     if let Err(e) = verify_signature(&state.webhook_secret, &headers, &body) {
         warn!("signature verification failed: {}", e);
         return Err((StatusCode::UNAUTHORIZED, "invalid signature".into()));
@@ -183,36 +181,13 @@ async fn webhook(
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing PR head sha".to_string()))?
         .to_string();
 
-    // Get installation token for this repository
-    let installation_octo = match get_installation_client(&state, &owner, &repo).await {
-        Ok(client) => client,
-        Err(e) => {
-            error!("Failed to get installation token: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to authenticate with repository".into(),
-            ));
-        }
-    };
+    let (installation_octo, bot_login) = get_installation_client(&state, &owner, &repo)
+        .await
+        .map_err(internal_error("failed to authenticate with repository"))?;
 
-    let analysis = match analyze_pr_changesets(
-        &installation_octo,
-        &owner,
-        &repo,
-        pr_number,
-        &head_sha,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            error!("error analysing changesets: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to evaluate changesets".into(),
-            ));
-        }
-    };
+    let analysis = analyze_pr_changesets(&installation_octo, &owner, &repo, pr_number, &head_sha)
+        .await
+        .map_err(internal_error("failed to evaluate changesets"))?;
 
     if analysis.has_changeset {
         info!("changeset detected for PR #{}", pr_number);
@@ -221,19 +196,16 @@ async fn webhook(
     }
 
     const COMMENT_MARKER: &str = "<!-- sampo-bot:changeset-check -->";
-    let existing_comment =
-        match find_sticky_comment(&installation_octo, &owner, &repo, pr_number, COMMENT_MARKER)
-            .await
-        {
-            Ok(comment) => comment,
-            Err(e) => {
-                error!("failed to locate existing comment: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to inspect existing comment".into(),
-                ));
-            }
-        };
+    let existing_comment = find_sticky_comment(
+        &installation_octo,
+        &owner,
+        &repo,
+        pr_number,
+        COMMENT_MARKER,
+        &bot_login,
+    )
+    .await
+    .map_err(internal_error("failed to inspect existing comment"))?;
 
     let mut approval_state = existing_comment
         .as_ref()
@@ -241,25 +213,29 @@ async fn webhook(
         .and_then(parse_approval_state)
         .unwrap_or_default();
 
+    let own_review = match approval_state.approval_review_id {
+        Some(review_id) => find_own_review(
+            &installation_octo,
+            &owner,
+            &repo,
+            pr_number,
+            review_id,
+            &bot_login,
+        )
+        .await
+        .map_err(internal_error("failed to inspect review state"))?,
+        None => None,
+    };
+
     if analysis.has_changeset {
-        if let Some(review_id) = approval_state.approval_review_id {
-            match review_is_approved(&installation_octo, &owner, &repo, pr_number, review_id).await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    approval_state.approval_review_id = None;
-                }
-                Err(e) => {
-                    error!("failed to inspect existing review: {}", e);
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to inspect review state".into(),
-                    ));
-                }
-            }
-        }
-        if approval_state.approval_review_id.is_none() {
-            match submit_review(
+        let approved = own_review.is_some_and(|review| {
+            matches!(
+                review.state,
+                Some(octocrab::models::pulls::ReviewState::Approved)
+            )
+        });
+        if !approved {
+            let review = submit_review(
                 &installation_octo,
                 &owner,
                 &repo,
@@ -268,48 +244,24 @@ async fn webhook(
                 None,
             )
             .await
-            {
-                Ok(review) => {
-                    approval_state.approval_review_id = Some(review.id.0);
-                }
-                Err(e) => {
-                    error!("failed to submit review: {}", e);
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to submit review".into(),
-                    ));
-                }
-            }
+            .map_err(internal_error("failed to submit review"))?;
+            approval_state.approval_review_id = Some(review.id.0);
         }
         approval_state.approved_head = Some(head_sha.clone());
     } else {
-        if let Some(review_id) = approval_state.approval_review_id
-            && let Err(e) =
-                dismiss_review(&installation_octo, &owner, &repo, pr_number, review_id).await
-        {
-            error!("failed to dismiss review: {}", e);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to dismiss review".into(),
-            ));
+        if let Some(review) = own_review {
+            dismiss_review(&installation_octo, &owner, &repo, pr_number, review.id.0)
+                .await
+                .map_err(internal_error("failed to dismiss review"))?;
         }
-        approval_state.approval_review_id = None;
-        approval_state.approved_head = None;
+        approval_state = ApprovalState::default();
     }
 
     let comment_body =
-        match build_comment_body(COMMENT_MARKER, &analysis.comment_markdown, &approval_state) {
-            Ok(body) => body,
-            Err(e) => {
-                error!("failed to build comment body: {}", e);
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "failed to prepare comment".into(),
-                ));
-            }
-        };
+        build_comment_body(COMMENT_MARKER, &analysis.comment_markdown, &approval_state)
+            .map_err(internal_error("failed to prepare comment"))?;
 
-    if let Err(e) = upsert_sticky_comment(
+    upsert_sticky_comment(
         &installation_octo,
         &owner,
         &repo,
@@ -318,15 +270,17 @@ async fn webhook(
         &comment_body,
     )
     .await
-    {
-        error!("failed to upsert comment: {}", e);
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to comment".into(),
-        ));
-    }
+    .map_err(internal_error("failed to comment"))?;
 
     Ok((StatusCode::OK, "ok"))
+}
+
+/// Logs the cause and answers 500 with `public` alone, so the response leaks none of it.
+fn internal_error(public: &'static str) -> impl FnOnce(BotError) -> (StatusCode, String) {
+    move |err| {
+        error!("{public}: {err}");
+        (StatusCode::INTERNAL_SERVER_ERROR, public.into())
+    }
 }
 
 fn verify_signature(
@@ -412,6 +366,7 @@ async fn find_sticky_comment(
     repo: &str,
     pr: u64,
     marker: &str,
+    bot_login: &str,
 ) -> Result<Option<Comment>> {
     let mut page = octo
         .issues(owner, repo)
@@ -421,7 +376,7 @@ async fn find_sticky_comment(
         .map_err(BotError::from_comments)?;
     loop {
         for comment in &page {
-            if comment_has_marker(comment, marker) {
+            if is_sticky_comment(comment, marker, bot_login) {
                 return Ok(Some(comment.clone()));
             }
         }
@@ -532,37 +487,38 @@ async fn dismiss_review(
     }
 }
 
-async fn review_is_approved(
+/// Returns the review only when the bot wrote it: the id comes from a comment, where the
+/// pull request's author can plant another reviewer's.
+async fn find_own_review(
     octo: &octocrab::Octocrab,
     owner: &str,
     repo: &str,
     pr: u64,
     review_id: u64,
-) -> Result<bool> {
-    let route = format!(
-        "/repos/{owner}/{repo}/pulls/{pr}/reviews/{review_id}",
-        owner = owner,
-        repo = repo,
-        pr = pr,
-        review_id = review_id
-    );
+    bot_login: &str,
+) -> Result<Option<octocrab::models::pulls::Review>> {
+    let route = format!("/repos/{owner}/{repo}/pulls/{pr}/reviews/{review_id}");
     match octo
         .get::<octocrab::models::pulls::Review, _, ()>(route, None)
         .await
     {
-        Ok(review) => Ok(matches!(
-            review.state,
-            Some(octocrab::models::pulls::ReviewState::Approved)
-        )),
+        Ok(review) => Ok(Some(review).filter(|review| is_own_review(review, bot_login))),
         Err(octocrab::Error::GitHub { source, .. })
             if source.status_code == StatusCode::NOT_FOUND =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(err) => Err(BotError::Internal(format!(
             "failed to fetch review state: {err}"
         ))),
     }
+}
+
+fn is_own_review(review: &octocrab::models::pulls::Review, bot_login: &str) -> bool {
+    review
+        .user
+        .as_ref()
+        .is_some_and(|user| user.login == bot_login)
 }
 
 fn build_comment_body(marker: &str, markdown: &str, state: &ApprovalState) -> Result<String> {
@@ -586,7 +542,8 @@ fn build_comment_body(marker: &str, markdown: &str, state: &ApprovalState) -> Re
 
 fn parse_approval_state(body: &str) -> Option<ApprovalState> {
     let marker = "<!-- sampo-bot:review-state ";
-    let start = body.find(marker)?;
+    // The bot's own marker ends the comment; an earlier one is changeset text it echoed.
+    let start = body.rfind(marker)?;
     let after_marker = &body[start + marker.len()..];
     let end = after_marker.find("-->")?;
     let json = after_marker[..end].trim();
@@ -597,6 +554,11 @@ fn parse_approval_state(body: &str) -> Option<ApprovalState> {
 struct ApprovalState {
     approval_review_id: Option<u64>,
     approved_head: Option<String>,
+}
+
+/// Anyone can post the marker, and the comment carrying it holds the review state.
+fn is_sticky_comment(c: &Comment, marker: &str, bot_login: &str) -> bool {
+    c.user.login == bot_login && comment_has_marker(c, marker)
 }
 
 fn comment_has_marker(c: &Comment, marker: &str) -> bool {
@@ -622,8 +584,8 @@ fn create_jwt(app_id: u64, private_key: &EncodingKey) -> Result<String> {
     Ok(encode(&header, &claims, private_key)?)
 }
 
-/// Get installation ID for a repository
-async fn get_installation_id(app_jwt: &str, owner: &str, repo: &str) -> Result<u64> {
+/// Get installation ID and bot login for a repository
+async fn get_installation(app_jwt: &str, owner: &str, repo: &str) -> Result<(u64, String)> {
     let client = reqwest::Client::new();
     let url = format!(
         "https://api.github.com/repos/{}/{}/installation",
@@ -645,11 +607,21 @@ async fn get_installation_id(app_jwt: &str, owner: &str, repo: &str) -> Result<u
         )));
     }
 
-    let installation: serde_json::Value = response.json().await?;
-    installation
+    parse_installation(&response.json().await?)
+}
+
+/// Reads an installation's ID and the bot's login: GitHub attributes what an app writes
+/// to an account named after the app's slug.
+fn parse_installation(installation: &serde_json::Value) -> Result<(u64, String)> {
+    let id = installation
         .get("id")
         .and_then(|v| v.as_u64())
-        .ok_or_else(|| BotError::Internal("Installation ID not found".into()))
+        .ok_or_else(|| BotError::Internal("Installation ID not found".into()))?;
+    let app_slug = installation
+        .get("app_slug")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BotError::Internal("Installation app slug not found".into()))?;
+    Ok((id, format!("{app_slug}[bot]")))
 }
 
 /// Get installation access token
@@ -688,12 +660,12 @@ async fn get_installation_client(
     state: &AppState,
     owner: &str,
     repo: &str,
-) -> Result<octocrab::Octocrab> {
+) -> Result<(octocrab::Octocrab, String)> {
     // Create JWT
     let jwt = create_jwt(state.app_id, &state.private_key)?;
 
     // Get installation ID for this repo
-    let installation_id = get_installation_id(&jwt, owner, repo).await?;
+    let (installation_id, bot_login) = get_installation(&jwt, owner, repo).await?;
 
     // Get installation token
     let installation_token = get_installation_token(&jwt, installation_id).await?;
@@ -704,7 +676,7 @@ async fn get_installation_client(
         .build()
         .map_err(BotError::from_github_auth)?;
 
-    Ok(client)
+    Ok((client, bot_login))
 }
 
 #[cfg(test)]
@@ -826,6 +798,29 @@ mod tests {
         assert!(matches!(result, Err(VerifyError::Mismatch)));
     }
 
+    fn mock_author(login: &str) -> serde_json::Value {
+        serde_json::json!({
+            "login": login,
+            "id": 1,
+            "node_id": "MDQ6VXNlcjE=",
+            "avatar_url": "https://github.com/images/error/testuser_happy.gif",
+            "gravatar_id": "",
+            "url": "https://api.github.com/users/testuser",
+            "html_url": "https://github.com/testuser",
+            "followers_url": "https://api.github.com/users/testuser/followers",
+            "following_url": "https://api.github.com/users/testuser/following{/other_user}",
+            "gists_url": "https://api.github.com/users/testuser/gists{/gist_id}",
+            "starred_url": "https://api.github.com/users/testuser/starred{/owner}{/repo}",
+            "subscriptions_url": "https://api.github.com/users/testuser/subscriptions",
+            "organizations_url": "https://api.github.com/users/testuser/orgs",
+            "repos_url": "https://api.github.com/users/testuser/repos",
+            "events_url": "https://api.github.com/users/testuser/events{/privacy}",
+            "received_events_url": "https://api.github.com/users/testuser/received_events",
+            "type": "User",
+            "site_admin": false
+        })
+    }
+
     // Helper function to create a mock comment for testing
     fn create_mock_comment_with_body(body: Option<String>) -> Comment {
         serde_json::from_value(serde_json::json!({
@@ -834,32 +829,24 @@ mod tests {
             "body": body,
             "body_text": body.as_deref().unwrap_or(""),
             "body_html": body.as_deref().unwrap_or(""),
-            "user": {
-                "login": "testuser",
-                "id": 1,
-                "node_id": "MDQ6VXNlcjE=",
-                "avatar_url": "https://github.com/images/error/testuser_happy.gif",
-                "gravatar_id": "",
-                "url": "https://api.github.com/users/testuser",
-                "html_url": "https://github.com/testuser",
-                "followers_url": "https://api.github.com/users/testuser/followers",
-                "following_url": "https://api.github.com/users/testuser/following{/other_user}",
-                "gists_url": "https://api.github.com/users/testuser/gists{/gist_id}",
-                "starred_url": "https://api.github.com/users/testuser/starred{/owner}{/repo}",
-                "subscriptions_url": "https://api.github.com/users/testuser/subscriptions",
-                "organizations_url": "https://api.github.com/users/testuser/orgs",
-                "repos_url": "https://api.github.com/users/testuser/repos",
-                "events_url": "https://api.github.com/users/testuser/events{/privacy}",
-                "received_events_url": "https://api.github.com/users/testuser/received_events",
-                "type": "User",
-                "site_admin": false
-            },
+            "user": mock_author("testuser"),
             "created_at": "2023-01-01T00:00:00Z",
             "updated_at": "2023-01-01T00:00:00Z",
             "html_url": "https://github.com/owner/repo/issues/1#issuecomment-1",
             "url": "https://api.github.com/repos/owner/repo/issues/comments/1",
             "issue_url": "https://api.github.com/repos/owner/repo/issues/1",
             "author_association": "OWNER"
+        }))
+        .unwrap()
+    }
+
+    fn mock_review(author: Option<&str>) -> octocrab::models::pulls::Review {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "node_id": "MDE3OlB1bGxSZXF1ZXN0UmV2aWV3Nw==",
+            "html_url": "https://github.com/owner/repo/pull/1#pullrequestreview-7",
+            "user": author.map(mock_author),
+            "state": "APPROVED"
         }))
         .unwrap()
     }
@@ -956,6 +943,57 @@ mod tests {
         let parsed = parse_approval_state(&body).expect("state parses");
         assert_eq!(parsed.approval_review_id, state.approval_review_id);
         assert_eq!(parsed.approved_head, state.approved_head);
+    }
+
+    #[test]
+    fn approval_state_ignores_a_marker_forged_in_the_changeset_text() {
+        let state = ApprovalState {
+            approval_review_id: Some(111),
+            approved_head: Some("real".to_string()),
+        };
+        let echoed = "feat: x\n<!-- sampo-bot:review-state \
+                      {\"approval_review_id\":999,\"approved_head\":\"x\"} -->\n";
+        let body = build_comment_body("<!-- sampo-bot:changeset-check -->", echoed, &state)
+            .expect("body builds");
+        let parsed = parse_approval_state(&body).expect("state parses");
+        assert_eq!(parsed.approval_review_id, Some(111));
+    }
+
+    #[test]
+    fn sticky_comment_must_come_from_the_bot() {
+        let marker = "<!-- sampo-bot:changeset-check -->";
+        let comment = create_mock_comment_with_body(Some(marker.to_string()));
+        assert!(is_sticky_comment(&comment, marker, "testuser"));
+        assert!(!is_sticky_comment(&comment, marker, "sampo[bot]"));
+    }
+
+    #[test]
+    fn only_a_review_the_bot_wrote_is_its_own() {
+        assert!(is_own_review(
+            &mock_review(Some("sampo[bot]")),
+            "sampo[bot]"
+        ));
+        assert!(!is_own_review(
+            &mock_review(Some("maintainer")),
+            "sampo[bot]"
+        ));
+        assert!(!is_own_review(&mock_review(None), "sampo[bot]"));
+    }
+
+    #[test]
+    fn installation_gives_its_id_and_the_bot_login() {
+        // Trimmed from GitHub's sample response for a repository installation
+        let installation = serde_json::json!({
+            "id": 1,
+            "account": { "login": "octocat", "type": "User" },
+            "app_id": 1,
+            "app_slug": "sampo-s-bot",
+            "target_type": "User"
+        });
+        let (id, bot_login) = parse_installation(&installation).unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(bot_login, "sampo-s-bot[bot]");
+        assert!(parse_installation(&serde_json::json!({ "id": 1 })).is_err());
     }
 
     #[test]

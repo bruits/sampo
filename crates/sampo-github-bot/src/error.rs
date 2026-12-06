@@ -20,10 +20,6 @@ pub enum BotError {
     Http(#[from] reqwest::Error),
     #[error("JWT error: {0}")]
     Jwt(#[from] jsonwebtoken::errors::Error),
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Verify(#[from] VerifyError),
     #[error("GitHub authentication failed: {0}")]
     GitHubAuth(String),
     #[error("Failed to fetch PR files: {0}")]

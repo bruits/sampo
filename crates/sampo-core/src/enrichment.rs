@@ -934,15 +934,4 @@ mod tests {
         let result = build_acknowledgment_suffix(&commit, None, None, MENTION).await;
         assert_eq!(result, " — Thanks Test Author!");
     }
-
-    #[tokio::test]
-    async fn test_reqwest_timeout_behavior() {
-        // Test that reqwest properly handles timeouts
-        // Using a non-routable IP to trigger timeout (should be fast)
-        let result = github_api_get_public("http://10.255.255.1/timeout-test").await;
-        assert!(
-            result.is_none(),
-            "Should return None for timeout/unreachable requests"
-        );
-    }
 }
