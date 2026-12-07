@@ -414,6 +414,29 @@ mod tests {
     }
 
     #[test]
+    fn gitea_duplicate_uses_unqualified_head() {
+        let (mut client, server) = serve_pr_responses(vec![
+            (
+                "409 Conflict",
+                r#"{"message":"pull request already exists"}"#,
+            ),
+            ("200 OK", MATCHING_PRS),
+            ("200 OK", UPDATED_PR),
+        ]);
+        client.platform = PullRequestPlatform::Gitea;
+        client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert!(
+            requests[1].contains("head=release%2Fmain"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[2].starts_with("PATCH /repos/owner/repo/pulls/2 "));
+    }
+
+    #[test]
     fn github_duplicate_updates_the_matching_pr() {
         let (client, server) = serve_pr_responses(vec![
             (
