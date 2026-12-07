@@ -40,7 +40,6 @@ struct GraphQLRequest {
 
 #[derive(Debug, Deserialize)]
 struct PullRequest {
-    number: u64,
     html_url: String,
 }
 
