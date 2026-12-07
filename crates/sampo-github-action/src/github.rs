@@ -44,6 +44,25 @@ struct PullRequest {
     html_url: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ExistingPullRequest {
+    number: u64,
+    head: PullRequestBranch,
+    base: PullRequestBranch,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestBranch {
+    #[serde(rename = "ref")]
+    branch: String,
+    repo: Option<PullRequestRepository>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestRepository {
+    full_name: String,
+}
+
 #[derive(Debug, Serialize)]
 struct PublishReleasePayload {
     draft: bool,
@@ -202,9 +221,21 @@ impl GitHubClient {
             })?;
 
         // Check if PR already exists
-        if status == 422 && error_text.contains("A pull request already exists") {
+        let github_duplicate =
+            status == 422 && error_text.contains("A pull request already exists");
+        let forgejo_duplicate = status == 409
+            && error_text
+                .to_ascii_lowercase()
+                .contains("pull request already exists");
+        if github_duplicate || forgejo_duplicate {
             println!("PR already exists, attempting to update...");
-            return self.find_and_update_existing_pr(head_branch, title, body);
+            return self.find_and_update_existing_pr(
+                head_branch,
+                base_branch,
+                title,
+                body,
+                forgejo_duplicate,
+            );
         }
 
         // Return the GitHub API error with context
@@ -220,17 +251,25 @@ impl GitHubClient {
     fn find_and_update_existing_pr(
         &self,
         head_branch: &str,
+        base_branch: &str,
         title: &str,
         body: &str,
+        forgejo: bool,
     ) -> Result<()> {
         let owner = self.repo.split('/').next().unwrap_or("");
-        let list_url = format!(
-            "{}/repos/{}/pulls?state=open&head={}:{}",
-            self.api_url, self.repo, owner, head_branch
-        );
+        let head = if forgejo {
+            head_branch.to_string()
+        } else {
+            format!("{}:{}", owner, head_branch)
+        };
+        let list_url = format!("{}/repos/{}/pulls", self.api_url, self.repo);
 
         let response = send(
-            self.request(Method::GET, &list_url),
+            self.request(Method::GET, &list_url).query(&[
+                ("state", "open"),
+                ("head", head.as_str()),
+                ("base", base_branch),
+            ]),
             "github-list-prs",
             &format!("HTTP request to {} failed", list_url),
         )?;
@@ -238,14 +277,28 @@ impl GitHubClient {
             format!("Failed to list PRs ({}): {}", status, error_text)
         })?;
 
-        let prs: Vec<PullRequest> = parse_json(response, "github-list-prs", "PR list response")?;
+        let prs: Vec<ExistingPullRequest> =
+            parse_json(response, "github-list-prs", "PR list response")?;
 
-        if let Some(pr) = prs.first() {
+        if let Some(pr) = prs.iter().find(|pr| {
+            pr.head.branch == head_branch
+                && pr.base.branch == base_branch
+                && pr
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&self.repo))
+        }) {
             println!("Found existing PR #{}, updating...", pr.number);
             self.update_pull_request(pr.number, title, body)
         } else {
-            println!("No open PR found for {}:{}", self.repo, head_branch);
-            Ok(())
+            Err(ActionError::SampoCommandFailed {
+                operation: "github-list-prs".to_string(),
+                message: format!(
+                    "No matching open PR found for {}:{} -> {}",
+                    self.repo, head_branch, base_branch
+                ),
+            })
         }
     }
 
@@ -659,6 +712,73 @@ fn parse_json<T: DeserializeOwned>(response: Response, operation: &str, what: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgejo_duplicate_updates_only_the_matching_pr() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let replies = [
+                (
+                    "409 Conflict",
+                    r#"{"message":"pull request already exists for these targets"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"[{"number":1,"head":{"ref":"release/main","repo":{"full_name":"other/repo"}},"base":{"ref":"main"}},{"number":2,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}]"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"number":2,"html_url":"https://example.com/2"}"#,
+                ),
+            ];
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                requests.push(line);
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let client = GitHubClient {
+            client: Client::new(),
+            api_url,
+            repo: "owner/repo".into(),
+            token: "token".into(),
+        };
+        client
+            .ensure_pull_request("release/main", "main", "title", "body")
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert!(
+            requests[1].contains("head=release%2Fmain"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[1].contains("base=main"), "{}", requests[1]);
+        assert!(requests[2].starts_with("PATCH /repos/owner/repo/pulls/2 "));
+    }
 
     #[test]
     fn test_payload_serialization() {
