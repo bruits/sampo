@@ -262,14 +262,19 @@ impl GitHubClient {
         } else {
             format!("{}:{}", owner, head_branch)
         };
-        let list_url = format!("{}/repos/{}/pulls", self.api_url, self.repo);
+        let mut list_url = Url::parse(&format!("{}/repos/{}/pulls", self.api_url, self.repo))
+            .map_err(|e| ActionError::SampoCommandFailed {
+                operation: "github-list-prs".to_string(),
+                message: format!("Invalid PR list URL: {}", e),
+            })?;
+        list_url
+            .query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("head", &head)
+            .append_pair("base", base_branch);
 
         let response = send(
-            self.request(Method::GET, &list_url).query(&[
-                ("state", "open"),
-                ("head", head.as_str()),
-                ("base", base_branch),
-            ]),
+            self.request(Method::GET, list_url.as_str()),
             "github-list-prs",
             &format!("HTTP request to {} failed", list_url),
         )?;
