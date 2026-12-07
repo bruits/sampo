@@ -1,5 +1,6 @@
 mod add;
 mod cli;
+mod distribute;
 mod init;
 mod names;
 mod prerelease;
@@ -106,6 +107,14 @@ fn main() -> ExitCode {
             Ok(false) => return exit::no_changes(),
             Err(e) => {
                 eprintln!("Failed to release packages: {e}");
+                return exit::ERROR;
+            }
+        },
+        Commands::Distribute(args) => match distribute::run(&args) {
+            Ok(true) => {}
+            Ok(false) => return exit::no_changes(),
+            Err(e) => {
+                eprintln!("Failed to distribute releases: {e}");
                 return exit::ERROR;
             }
         },

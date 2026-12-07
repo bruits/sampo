@@ -39,6 +39,9 @@ pub enum SampoError {
     #[error("Release error: {0}")]
     Release(String),
 
+    #[error("Distribution error: {0}")]
+    Distribute(String),
+
     #[error("Pre-release error: {0}")]
     Prerelease(String),
 

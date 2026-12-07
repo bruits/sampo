@@ -88,6 +88,22 @@ pub fn run_publish(
     })
 }
 
+pub fn check_distribute_config(workspace: &Path) -> Result<()> {
+    sampo_core::check_distribute_config(workspace).map_err(|e| ActionError::SampoCommandFailed {
+        operation: "distribute".to_string(),
+        message: e.to_string(),
+    })
+}
+
+pub fn run_distribute(workspace: &Path, dry_run: bool, tags: &[String]) -> Result<()> {
+    sampo_core::run_distribute(workspace, dry_run, tags)
+        .map(|_| ())
+        .map_err(|e| ActionError::SampoCommandFailed {
+            operation: "distribute".to_string(),
+            message: e.to_string(),
+        })
+}
+
 /// Dry-run stabilize release to compute the stable version plan.
 pub fn capture_stabilize_plan(workspace: &Path) -> Result<ReleasePlan> {
     let release_output =

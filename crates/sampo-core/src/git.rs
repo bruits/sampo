@@ -1,6 +1,7 @@
 use crate::errors::{Result, SampoError};
 #[cfg(test)]
 use std::cell::RefCell;
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(test)]
@@ -88,4 +89,24 @@ pub fn current_branch() -> Result<String> {
     }
 
     Ok(branch)
+}
+
+/// The tags that point at the commit checked out in `repo_root`.
+pub fn tags_at_head(repo_root: &Path) -> Result<Vec<String>> {
+    let output = Command::new("git")
+        .args(["tag", "--points-at", "HEAD"])
+        .current_dir(repo_root)
+        .output()?;
+
+    if !output.status.success() {
+        return Err(SampoError::Git(format!(
+            "git tag --points-at HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
 }

@@ -62,6 +62,7 @@ enum Mode {
     Auto,
     Release,
     Publish,
+    Distribute,
 }
 
 impl Mode {
@@ -70,6 +71,7 @@ impl Mode {
             "auto" | "automatic" => Mode::Auto,
             "release" => Mode::Release,
             "publish" => Mode::Publish,
+            "distribute" => Mode::Distribute,
             _ => Mode::Auto,
         }
     }
@@ -331,6 +333,12 @@ fn run() -> Result<()> {
 
     let repo_config = SampoConfig::load(&workspace).unwrap_or_default();
 
+    // Only reads releases that exist already, so it runs from any checkout, a tag's included.
+    if matches!(config.mode, Mode::Distribute) {
+        git::setup_bot_user(&workspace)?;
+        return sampo::run_distribute(&workspace, config.dry_run, &[]);
+    }
+
     let branch = current_branch()?;
     if !repo_config.is_release_branch(&branch) {
         return Err(SampoError::Release(format!(
@@ -400,6 +408,12 @@ fn execute_operations(
 ) -> Result<bool> {
     let mut released = false;
 
+    // A wrong `[distribute]` entry fails here, while nothing is published yet.
+    let distributes = !repo_config.distribute_homebrew.is_empty();
+    if distributes && matches!(config.mode, Mode::Auto | Mode::Publish) {
+        sampo::check_distribute_config(workspace)?;
+    }
+
     match config.mode {
         Mode::Auto => {
             let plan = sampo::capture_release_plan(workspace)?;
@@ -468,7 +482,7 @@ fn execute_operations(
                     None
                 };
                 let extra_args = build_publish_extra_args(config);
-                post_merge_publish(
+                let new_tags = post_merge_publish(
                     workspace,
                     config.dry_run,
                     &extra_args,
@@ -477,6 +491,9 @@ fn execute_operations(
                     github_client.as_ref(),
                     published,
                 )?;
+                if distributes {
+                    distribute_releases(workspace, config.dry_run, &new_tags, &github_options)?;
+                }
             }
         }
         Mode::Release => {
@@ -491,7 +508,7 @@ fn execute_operations(
                 None
             };
             let extra_args = build_publish_extra_args(config);
-            post_merge_publish(
+            let new_tags = post_merge_publish(
                 workspace,
                 config.dry_run,
                 &extra_args,
@@ -500,7 +517,12 @@ fn execute_operations(
                 github_client.as_ref(),
                 published,
             )?;
+            if distributes {
+                distribute_releases(workspace, config.dry_run, &new_tags, &github_options)?;
+            }
         }
+        // Handled before the release branch check.
+        Mode::Distribute => {}
     }
 
     Ok(released)
@@ -806,7 +828,8 @@ fn build_publish_extra_args(config: &Config) -> PublishExtraArgs {
     }
 }
 
-/// Run `sampo publish` and handle the post-merge duties (tag push, GitHub releases).
+/// Run `sampo publish` and handle the post-merge duties (tag push, GitHub releases), and
+/// return the tags it created, or would create in a dry run.
 /// Sets `published` only when a tag, release, or asset landed, so the workflow can tell if a
 /// real publish happened, and fails at the end when one did not land. Combined with
 /// `sampo_core::run_publish` (which skips crates already published or marked
@@ -819,7 +842,7 @@ fn post_merge_publish(
     github_options: &GitHubReleaseOptions,
     github_client: Option<&github::GitHubClient>,
     published: &mut bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Setup git identity for tag creation
     git::setup_bot_user(workspace)?;
 
@@ -855,7 +878,44 @@ fn post_merge_publish(
         println!("No new tags were created during publish.");
     }
 
-    Ok(())
+    Ok(new_tags)
+}
+
+/// Distribution reads the GitHub release of a tag, so it follows `create-github-release`:
+/// without it, a later `distribute` run does the work. Tags found at HEAD are included, so that
+/// a rerun retries a failed channel.
+fn distribute_releases(
+    workspace: &Path,
+    dry_run: bool,
+    new_tags: &[String],
+    github_options: &GitHubReleaseOptions,
+) -> Result<()> {
+    let mut tags = if dry_run {
+        new_tags.to_vec()
+    } else {
+        sampo_core::git::tags_at_head(workspace)?
+    };
+    // A commit that released nothing has nothing to distribute either.
+    if tags.is_empty() {
+        return Ok(());
+    }
+    if !github_options.create_github_release.is_enabled() {
+        println!(
+            "Skipping distribution: it reads the GitHub releases, which this run does not create (create-github-release is off). Run the action with `command: distribute` once they exist."
+        );
+        return Ok(());
+    }
+
+    let config = SampoConfig::load(workspace).ok();
+    tags.retain(|tag| {
+        github_options
+            .create_github_release
+            .matches_tag(tag, config.as_ref())
+    });
+    if tags.is_empty() {
+        return Ok(());
+    }
+    sampo::run_distribute(workspace, dry_run, &tags)
 }
 
 /// Completes the releases of the version tags already at HEAD too, which a rerun after a failure
@@ -924,7 +984,7 @@ fn push_tags_and_create_releases(
         return failures;
     };
 
-    match git::tags_at_head(workspace) {
+    match sampo_core::git::tags_at_head(workspace) {
         Ok(tags) => {
             let earlier_tags = tags.into_iter().filter(|tag| {
                 !new_tags.contains(tag) && parse_tag_with_config(tag, config.as_ref()).is_some()

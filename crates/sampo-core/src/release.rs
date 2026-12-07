@@ -139,6 +139,16 @@ pub(crate) fn resolve_package_spec<'a>(
 }
 
 fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Result<String> {
+    resolve_config_package(workspace, value, context)
+        .map(|info| info.canonical_identifier().to_string())
+}
+
+/// Resolves a package reference written in the configuration, naming `context` on failure.
+pub(crate) fn resolve_config_package<'a>(
+    workspace: &'a Workspace,
+    value: &str,
+    context: &str,
+) -> Result<&'a PackageInfo> {
     let spec = PackageSpecifier::parse(value).map_err(|reason| {
         SampoError::Config(format!(
             "{}: invalid package reference '{}': {}",
@@ -147,7 +157,7 @@ fn resolve_config_value(workspace: &Workspace, value: &str, context: &str) -> Re
     })?;
 
     match workspace.resolve_specifier(&spec) {
-        SpecResolution::Match(info) => Ok(info.canonical_identifier().to_string()),
+        SpecResolution::Match(info) => Ok(info),
         SpecResolution::NotFound { query } => Err(SampoError::Config(format!(
             "{}: package '{}' not found in the workspace.",
             context,

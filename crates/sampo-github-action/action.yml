@@ -4,7 +4,7 @@ author: "bruits"
 
 inputs:
   command:
-    description: "Operation: auto | release | publish"
+    description: "Operation: auto | release | publish | distribute"
     required: false
     default: "auto"
   dry-run:

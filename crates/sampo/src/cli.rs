@@ -24,6 +24,9 @@ pub enum Commands {
     /// Consume changesets, bump versions, and update changelogs to prepare for release.
     Release(ReleaseArgs),
 
+    /// Send the binaries of released packages to the channels the configuration names
+    Distribute(DistributeArgs),
+
     /// Manage pre-release versions for workspace packages
     Pre(PreArgs),
 
@@ -97,6 +100,19 @@ pub struct ReleaseArgs {
     /// Dry-run: compute and show changes without modifying files
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args, Default)]
+#[command(after_long_help = "\
+Examples:\n  sampo distribute --dry-run\n  sampo distribute --tag my-app-v1.2.0\n\nBehavior:\n  - Reads the published GitHub release of each version tag at HEAD: asset names, URLs, and checksums.\n  - Sends each release to the [distribute] channels of its package, and leaves alone a channel that already holds it.\n  - Tries every channel, then fails if one did not go through. Run it again to retry.\n\nHOMEBREW_TAP_TOKEN authenticates the push to a tap over HTTPS, and GITHUB_TOKEN the release lookup.")]
+pub struct DistributeArgs {
+    /// Dry-run: show what each channel would receive without pushing anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Distribute the release of this tag instead of the tags at HEAD (repeatable)
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Args, Default)]
@@ -251,6 +267,27 @@ mod tests {
         match cli.command {
             Commands::Add(args) => {
                 assert!(args.tag.is_none());
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn parses_distribute_with_tags() {
+        let cli = Cli::try_parse_from([
+            "sampo",
+            "distribute",
+            "--dry-run",
+            "--tag",
+            "a-v1.0.0",
+            "--tag",
+            "b-v2.0.0",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Distribute(args) => {
+                assert!(args.dry_run);
+                assert_eq!(args.tags, ["a-v1.0.0", "b-v2.0.0"]);
             }
             _ => panic!("wrong variant"),
         }

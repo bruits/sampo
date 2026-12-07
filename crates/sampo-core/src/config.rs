@@ -64,6 +64,114 @@ impl PackageSelection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomebrewTap {
+    /// May be left out in a workspace of one package.
+    pub package: Option<String>,
+    /// `owner/repo` on GitHub, or any git URL.
+    pub tap: String,
+    /// Formula name, the package name by default.
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    pub license: Option<String>,
+    /// Executables the archives hold, the package name by default.
+    pub binaries: Vec<String>,
+}
+
+impl HomebrewTap {
+    const KEYS: [&str; 7] = [
+        "package",
+        "tap",
+        "name",
+        "description",
+        "homepage",
+        "license",
+        "binaries",
+    ];
+
+    fn parse(entry: &toml::Value, context: &str) -> Result<Self, SampoError> {
+        let table = entry.as_table().ok_or_else(|| {
+            SampoError::Config(format!(
+                "{context} must be a table, as [[distribute.homebrew]]"
+            ))
+        })?;
+        if let Some(unknown) = table.keys().find(|key| !Self::KEYS.contains(&key.as_str())) {
+            return Err(SampoError::Config(format!(
+                "{context}: unknown key '{unknown}' (expected one of: {})",
+                Self::KEYS.join(", ")
+            )));
+        }
+
+        let string = |key: &str| match table.get(key) {
+            None => Ok(None),
+            Some(value) => match value.as_str().map(str::trim) {
+                Some(text) if !text.is_empty() => Ok(Some(text.to_string())),
+                _ => Err(SampoError::Config(format!(
+                    "{context}: {key} must be a non-empty string"
+                ))),
+            },
+        };
+
+        let binaries = match table.get("binaries") {
+            None => Vec::new(),
+            Some(value) => value
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .and_then(|items| {
+                    items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    SampoError::Config(format!(
+                        "{context}: binaries must be a non-empty array of strings"
+                    ))
+                })?,
+        };
+
+        Ok(Self {
+            package: string("package")?,
+            tap: string("tap")?
+                .ok_or_else(|| SampoError::Config(format!("{context}: tap is required")))?,
+            name: string("name")?,
+            description: string("description")?,
+            homepage: string("homepage")?,
+            license: string("license")?,
+            binaries,
+        })
+    }
+}
+
+fn parse_distribute(value: Option<&toml::Value>) -> Result<Vec<HomebrewTap>, SampoError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let table = value
+        .as_table()
+        .ok_or_else(|| SampoError::Config("distribute must be a table".into()))?;
+    if let Some(unknown) = table.keys().find(|key| key.as_str() != "homebrew") {
+        return Err(SampoError::Config(format!(
+            "distribute.{unknown} is not a distribution channel (expected: homebrew)"
+        )));
+    }
+
+    match table.get("homebrew") {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(entries)) => entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                HomebrewTap::parse(entry, &format!("distribute.homebrew entry {}", index + 1))
+            })
+            .collect(),
+        Some(_) => Err(SampoError::Config(
+            "distribute.homebrew must be an array of tables: write [[distribute.homebrew]], not [distribute.homebrew]".into(),
+        )),
+    }
+}
+
 /// Configuration for Sampo
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -98,6 +206,7 @@ pub struct Config {
     pub git_tag_unpublished: PackageSelection,
     /// Which npm packages `sampo publish` stages for approval.
     pub npm_stage: PackageSelection,
+    pub distribute_homebrew: Vec<HomebrewTap>,
 }
 
 impl Default for Config {
@@ -126,6 +235,7 @@ impl Default for Config {
             git_short_tags_format: TagTemplate::from_static(DEFAULT_SHORT_TAGS_FORMAT),
             git_tag_unpublished: PackageSelection::All,
             npm_stage: PackageSelection::Never,
+            distribute_homebrew: Vec::new(),
         }
     }
 }
@@ -324,6 +434,8 @@ impl Config {
             PackageSelection::Never,
         )?;
 
+        let distribute_homebrew = parse_distribute(value.get("distribute"))?;
+
         Ok(Self {
             version,
             github_repository,
@@ -348,6 +460,7 @@ impl Config {
             git_short_tags_format,
             git_tag_unpublished,
             npm_stage,
+            distribute_homebrew,
         })
     }
 
@@ -1170,5 +1283,119 @@ mod tests {
         );
         // Legacy-shape tags are rejected once the user opts into the disambiguating template.
         assert_eq!(config.parse_tag("my-package-v1.2.3"), None);
+    }
+
+    fn load_config(text: &str) -> Result<Config, SampoError> {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(temp.path().join(".sampo/config.toml"), text).unwrap();
+        Config::load(temp.path())
+    }
+
+    #[test]
+    fn reads_homebrew_taps() {
+        let config = load_config(
+            "[[distribute.homebrew]]
+tap = \"bruits/homebrew-tap\"
+
+\
+             [[distribute.homebrew]]
+package = \"cargo/sampo\"
+tap = \"https://example.com/tap.git\"
+\
+             name = \"sampo-cli\"
+description = \"Automate releases\"
+homepage = \"https://example.com\"
+\
+             license = \"MIT\"
+binaries = [\"sampo\", \"cargo-sampo\"]
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.distribute_homebrew,
+            [
+                HomebrewTap {
+                    package: None,
+                    tap: "bruits/homebrew-tap".to_string(),
+                    name: None,
+                    description: None,
+                    homepage: None,
+                    license: None,
+                    binaries: Vec::new(),
+                },
+                HomebrewTap {
+                    package: Some("cargo/sampo".to_string()),
+                    tap: "https://example.com/tap.git".to_string(),
+                    name: Some("sampo-cli".to_string()),
+                    description: Some("Automate releases".to_string()),
+                    homepage: Some("https://example.com".to_string()),
+                    license: Some("MIT".to_string()),
+                    binaries: vec!["sampo".to_string(), "cargo-sampo".to_string()],
+                },
+            ]
+        );
+        assert!(
+            load_config(
+                "[git]
+"
+            )
+            .unwrap()
+            .distribute_homebrew
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_distribute_entries_that_would_be_silently_ignored() {
+        let cases = [
+            (
+                "[distribute.homebrew]
+tap = \"a/b\"
+",
+                "distribute.homebrew must be an array of tables: write [[distribute.homebrew]]",
+            ),
+            (
+                "[[distribute.hombrew]]
+tap = \"a/b\"
+",
+                "distribute.hombrew is not a distribution channel (expected: homebrew)",
+            ),
+            (
+                "[[distribute.homebrew]]
+package = \"a\"
+",
+                "distribute.homebrew entry 1: tap is required",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+
+[[distribute.homebrew]]
+tap = \"a/b\"
+binary = \"a\"
+",
+                "distribute.homebrew entry 2: unknown key 'binary'",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+name = 1
+",
+                "distribute.homebrew entry 1: name must be a non-empty string",
+            ),
+            (
+                "[[distribute.homebrew]]
+tap = \"a/b\"
+binaries = \"a\"
+",
+                "distribute.homebrew entry 1: binaries must be a non-empty array of strings",
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = load_config(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }
