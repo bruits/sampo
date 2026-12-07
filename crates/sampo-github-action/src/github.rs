@@ -220,20 +220,26 @@ impl GitHubClient {
             })?;
 
         // Check if PR already exists
-        let github_duplicate =
-            status == 422 && error_text.contains("A pull request already exists");
-        let forgejo_duplicate = status == 409
+        let head_filter = if status == 422 && error_text.contains("A pull request already exists") {
+            let owner = self.repo.split('/').next().unwrap_or("");
+            Some(format!("{}:{}", owner, head_branch))
+        } else if status == 409
             && error_text
                 .to_ascii_lowercase()
-                .contains("pull request already exists");
-        if github_duplicate || forgejo_duplicate {
+                .contains("pull request already exists")
+        {
+            Some(head_branch.to_string())
+        } else {
+            None
+        };
+        if let Some(head_filter) = head_filter {
             println!("PR already exists, attempting to update...");
             return self.find_and_update_existing_pr(
                 head_branch,
                 base_branch,
                 title,
                 body,
-                forgejo_duplicate,
+                &head_filter,
             );
         }
 
@@ -253,14 +259,8 @@ impl GitHubClient {
         base_branch: &str,
         title: &str,
         body: &str,
-        forgejo: bool,
+        head_filter: &str,
     ) -> Result<()> {
-        let owner = self.repo.split('/').next().unwrap_or("");
-        let head = if forgejo {
-            head_branch.to_string()
-        } else {
-            format!("{}:{}", owner, head_branch)
-        };
         let mut list_url = Url::parse(&format!("{}/repos/{}/pulls", self.api_url, self.repo))
             .map_err(|e| ActionError::SampoCommandFailed {
                 operation: "github-list-prs".to_string(),
@@ -269,7 +269,7 @@ impl GitHubClient {
         list_url
             .query_pairs_mut()
             .append_pair("state", "open")
-            .append_pair("head", &head)
+            .append_pair("head", head_filter)
             .append_pair("base", base_branch);
 
         let response = send(
