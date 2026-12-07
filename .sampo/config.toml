@@ -18,3 +18,8 @@ mirrored = [[
   "npm/@bruits/sampo-darwin-arm64",
   "npm/@bruits/sampo-win32-x64",
 ]]
+
+[[distribute.homebrew]]
+package = "cargo/sampo"
+tap = "bruits/homebrew-tap"
+description = "Automate changelogs, versioning, and publishing"
