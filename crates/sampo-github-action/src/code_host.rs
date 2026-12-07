@@ -8,7 +8,7 @@ use std::time::Duration;
 mod gitlab;
 
 pub(crate) trait ChangeRequestHost {
-    fn ensure_pull_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()>;
+    fn ensure_change_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()>;
 }
 
 #[derive(Debug, Serialize)]
@@ -86,9 +86,13 @@ impl PullRequestClient {
         })
     }
     fn request(&self, method: Method, url: impl IntoUrl) -> RequestBuilder {
+        let auth = match self.platform {
+            PullRequestPlatform::Gitea => format!("token {}", self.token),
+            _ => format!("Bearer {}", self.token),
+        };
         self.client
             .request(method, url)
-            .bearer_auth(&self.token)
+            .header("Authorization", auth)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
     }
@@ -262,7 +266,7 @@ impl PullRequestClient {
 }
 
 impl ChangeRequestHost for PullRequestClient {
-    fn ensure_pull_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()> {
+    fn ensure_change_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()> {
         PullRequestClient::ensure_pull_request(self, head, base, title, body)
     }
 }
@@ -271,13 +275,13 @@ pub(crate) fn create() -> Result<Box<dyn ChangeRequestHost>> {
     let platform = std::env::var("SAMPO_CODE_HOST").unwrap_or_else(|_| "auto".to_string());
     if platform.eq_ignore_ascii_case("gitlab") {
         let project = std::env::var("CI_PROJECT_PATH")
-            .map_err(|_| ActionError::GitHubCredentialsNotAvailable)?;
+            .map_err(|_| ActionError::GitLabCredentialsNotAvailable)?;
         let token = std::env::var("GITLAB_TOKEN")
-            .map_err(|_| ActionError::GitHubCredentialsNotAvailable)?;
+            .map_err(|_| ActionError::GitLabCredentialsNotAvailable)?;
         let api = std::env::var("CI_API_V4_URL")
-            .map_err(|_| ActionError::GitHubCredentialsNotAvailable)?;
+            .map_err(|_| ActionError::GitLabCredentialsNotAvailable)?;
         if project.is_empty() || token.is_empty() || api.is_empty() {
-            return Err(ActionError::GitHubCredentialsNotAvailable);
+            return Err(ActionError::GitLabCredentialsNotAvailable);
         }
         return Ok(Box::new(gitlab::GitLabClient::new(project, token, api)?));
     }
@@ -481,7 +485,7 @@ mod tests {
         )
         .unwrap();
         client
-            .ensure_pull_request("release/main", "main", "title", "body")
+            .ensure_change_request("release/main", "main", "title", "body")
             .unwrap();
         let requests = server.join().unwrap();
         assert!(
@@ -509,7 +513,7 @@ mod tests {
             gitlab::GitLabClient::new("group/project".into(), "token".into(), transport.api_url)
                 .unwrap();
         client
-            .ensure_pull_request("release/main", "main", "title", "body")
+            .ensure_change_request("release/main", "main", "title", "body")
             .unwrap();
         let requests = server.join().unwrap();
         assert!(

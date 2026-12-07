@@ -629,7 +629,7 @@ fn prepare_release_pr(
     )?;
 
     // Create PR
-    github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
+    github_client.ensure_change_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
 
     // Switch back to the release branch's base to keep the workspace ready for subsequent steps
     git::git(&["checkout", branch], Some(workspace))?;
@@ -732,7 +732,7 @@ fn prepare_stabilize_pr(
         Some(workspace),
     )?;
 
-    github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
+    github_client.ensure_change_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
     git::git(&["checkout", branch], Some(workspace))?;
 
     println!(

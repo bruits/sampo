@@ -111,6 +111,14 @@ These outputs can be used to gate subsequent steps, example:
 
 ## Configuration
 
+The change-request client can be selected with the `SAMPO_CODE_HOST` environment variable:
+`auto` (default, GitHub/Forgejo-compatible responses), `github`, `forgejo`, `gitea`, or
+`gitlab`. The GitHub-compatible clients read `GITHUB_REPOSITORY`, `GITHUB_TOKEN`, and
+`GITHUB_API_URL`. The GitLab merge-request client reads `CI_PROJECT_PATH`, `CI_API_V4_URL`,
+and `GITLAB_TOKEN`; outside GitHub Actions also set `GITHUB_WORKSPACE` or the working
+directory input. GitLab and Gitea support for change requests is experimental. This selection
+does not add GitLab release, asset, or discussion support.
+
 The action supports the following inputs:
 
 - `command`: `auto`, `release`, or `publish` (default: `auto`).

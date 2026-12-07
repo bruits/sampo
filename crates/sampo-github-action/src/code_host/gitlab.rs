@@ -60,7 +60,7 @@ impl GitLabClient {
 }
 
 impl ChangeRequestHost for GitLabClient {
-    fn ensure_pull_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()> {
+    fn ensure_change_request(&self, head: &str, base: &str, title: &str, body: &str) -> Result<()> {
         let endpoint = self.endpoint()?;
         let mut list_url = endpoint.clone();
         list_url
