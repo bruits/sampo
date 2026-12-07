@@ -1,5 +1,5 @@
+mod code_host;
 mod error;
-mod forgejo;
 mod git;
 mod github;
 mod sampo;
@@ -413,17 +413,23 @@ fn execute_operations(
                     plan.releases.len()
                 );
                 let plan_requires_stabilize = plan_includes_prerelease(&plan.releases);
-                let github_client = create_github_client()?;
+                let github_client = create_change_request_host()?;
                 let release_prepared = prepare_release_pr(
                     workspace,
                     config,
                     repo_config,
                     branch,
-                    &github_client,
+                    github_client.as_ref(),
                     Some(plan),
                 )?;
                 let stabilize_prepared = if release_prepared && plan_requires_stabilize {
-                    prepare_stabilize_pr(workspace, config, repo_config, branch, &github_client)?
+                    prepare_stabilize_pr(
+                        workspace,
+                        config,
+                        repo_config,
+                        branch,
+                        github_client.as_ref(),
+                    )?
                 } else {
                     if plan_requires_stabilize && !release_prepared {
                         println!(
@@ -447,13 +453,13 @@ fn execute_operations(
                         "No pending changesets but prerelease packages exist on branch '{}'; checking for stabilize PR.",
                         branch
                     );
-                    let github_client = create_github_client()?;
+                    let github_client = create_change_request_host()?;
                     released = prepare_stabilize_pr(
                         workspace,
                         config,
                         repo_config,
                         branch,
-                        &github_client,
+                        github_client.as_ref(),
                     )?;
                 }
                 println!(
@@ -531,12 +537,16 @@ fn create_github_client() -> Result<github::GitHubClient> {
     github::GitHubClient::new(repo, token)
 }
 
+fn create_change_request_host() -> Result<Box<dyn code_host::ChangeRequestHost>> {
+    code_host::create()
+}
+
 fn prepare_release_pr(
     workspace: &Path,
     config: &Config,
     repo_config: &SampoConfig,
     branch: &str,
-    github_client: &github::GitHubClient,
+    github_client: &dyn code_host::ChangeRequestHost,
     provided_plan: Option<ReleasePlan>,
 ) -> Result<bool> {
     let plan = match provided_plan {
@@ -637,7 +647,7 @@ fn prepare_stabilize_pr(
     config: &Config,
     repo_config: &SampoConfig,
     branch: &str,
-    github_client: &github::GitHubClient,
+    github_client: &dyn code_host::ChangeRequestHost,
 ) -> Result<bool> {
     let prerelease_packages = collect_prerelease_packages(workspace)?;
     if prerelease_packages.is_empty() {
