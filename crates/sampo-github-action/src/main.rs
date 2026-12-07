@@ -1,4 +1,5 @@
 mod error;
+mod forgejo;
 mod git;
 mod github;
 mod sampo;

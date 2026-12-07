@@ -1,4 +1,5 @@
 use crate::error::{ActionError, Result};
+use crate::forgejo::ForgejoClient;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{IntoUrl, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -220,27 +221,21 @@ impl GitHubClient {
             })?;
 
         // Check if PR already exists
-        let head_filter = if status == 422 && error_text.contains("A pull request already exists") {
+        if status == 422 && error_text.contains("A pull request already exists") {
             let owner = self.repo.split('/').next().unwrap_or("");
-            Some(format!("{}:{}", owner, head_branch))
-        } else if status == 409
-            && error_text
-                .to_ascii_lowercase()
-                .contains("pull request already exists")
-        {
-            Some(head_branch.to_string())
-        } else {
-            None
-        };
-        if let Some(head_filter) = head_filter {
             println!("PR already exists, attempting to update...");
             return self.find_and_update_existing_pr(
                 head_branch,
                 base_branch,
                 title,
                 body,
-                &head_filter,
+                &format!("{}:{}", owner, head_branch),
             );
+        }
+        let forgejo = ForgejoClient::new(self);
+        if ForgejoClient::is_duplicate_pull_request(status, &error_text) {
+            println!("PR already exists, attempting to update...");
+            return forgejo.update_existing_pull_request(head_branch, base_branch, title, body);
         }
 
         // Return the GitHub API error with context
@@ -253,7 +248,7 @@ impl GitHubClient {
         })
     }
 
-    fn find_and_update_existing_pr(
+    pub(crate) fn find_and_update_existing_pr(
         &self,
         head_branch: &str,
         base_branch: &str,
