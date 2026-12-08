@@ -373,6 +373,15 @@ impl GitHubClient {
             let status = response.status();
             let error_text = response.text().unwrap_or_default();
 
+            // Forgejo returns 409 when a release already exists, including for
+            // responses that do not identify the duplicate. Confirm the tag
+            // before treating the conflict as a successful retry.
+            if status == 409
+                && let Some(release) = self.published_release_by_tag(tag)?
+            {
+                return Ok(release);
+            }
+
             if status == 422 && error_text.contains("already_exists") {
                 println!("Release for {} already exists, fetching it.", tag);
                 return self.published_release_by_tag(tag)?.ok_or_else(|| {
@@ -859,6 +868,39 @@ mod tests {
                 "GET /repos/owner/repo/pulls?state=open&head=release%2Fmain&base=main",
             ]
         );
+    }
+
+    #[test]
+    fn forgejo_existing_release_is_a_successful_retry() {
+        let (client, requests) = serve_api(&[
+            ("409 Conflict", r#"{"message":"Release has no Tag"}"#),
+            (
+                "200 OK",
+                r#"{"id":1,"tag_name":"example-v1.2.3","upload_url":"https://example.com/upload{?name}","html_url":"https://example.com/release","draft":false}"#,
+            ),
+        ]);
+        let release = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap();
+        assert!(!release.created);
+        assert_eq!(release.tag_name, "example-v1.2.3");
+        assert_eq!(
+            requests.lock().unwrap()[1],
+            "GET /repos/owner/repo/releases/tags/example-v1.2.3"
+        );
+    }
+
+    #[test]
+    fn forgejo_conflict_without_release_remains_an_error() {
+        let (client, requests) = serve_api(&[
+            ("409 Conflict", r#"{"message":"branch is locked"}"#),
+            ("404 Not Found", r#"{"message":"not found"}"#),
+        ]);
+        let error = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("branch is locked"));
+        assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
     #[test]
