@@ -304,7 +304,7 @@ Writes the formula `Formula/<name>.rb` from the macOS and Linux archives of the 
 
 `binaries`: The executables to install from the archives (default: one, named after the package).
 
-#### `[[distribute.aur]]`
+#### `[[distribute.aur]]` (beta)
 
 Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives of the release (x86_64 and aarch64), and pushes them to the [AUR](https://aur.archlinux.org/), which creates the package at the first push. The package installs each binary from the root of its archive, or from the one directory the archive holds. Pre-releases are skipped, and a package that holds a newer version is left alone.
 
@@ -320,7 +320,7 @@ Sampo pushes over SSH with the private key in the `AUR_SSH_PRIVATE_KEY` environm
 
 `binaries`: The executables to install from the archives (default: one, named after the package).
 
-#### `[[distribute.s3]]`
+#### `[[distribute.s3]]` (beta)
 
 Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/<asset name>`, after checking each download against the sha256 GitHub published with the release. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which finds its credentials and region in its usual environment variables and files, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. A store that refuses the checksums recent AWS CLI versions send needs `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`.
 
