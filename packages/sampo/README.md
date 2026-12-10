@@ -4,7 +4,7 @@ Automate changelogs, versioning, and publishing—even for monorepos across mult
 
 Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
 
-Sampo can also distribute your binaries: [Homebrew](https://brew.sh) taps, the [AUR](https://aur.archlinux.org) (beta), S3-compatible buckets (beta)... And more [coming soon](https://github.com/bruits/sampo/issues/404)!
+Sampo can also distribute your binaries to [Homebrew](https://brew.sh) taps, the [AUR](https://aur.archlinux.org), S3-compatible buckets... And more [coming soon](https://github.com/bruits/sampo/issues/404)!
 
 ## Development
 
