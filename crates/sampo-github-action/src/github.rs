@@ -147,7 +147,17 @@ pub struct Release {
 #[derive(Debug, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
-    pub state: String,
+    /// `uploaded` on GitHub once the upload completed. Forgejo and Gitea have no such field:
+    /// they only list finished uploads.
+    state: Option<String>,
+}
+
+impl ReleaseAsset {
+    pub fn is_uploaded(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_none_or(|state| state == "uploaded")
+    }
 }
 
 impl Release {

@@ -1134,7 +1134,7 @@ fn create_github_release_for_tag(
                 let uploaded = release
                     .assets
                     .iter()
-                    .any(|a| a.name == asset.asset_name && a.state == "uploaded");
+                    .any(|a| a.name == asset.asset_name && a.is_uploaded());
                 if uploaded {
                     println!("Release asset '{}' is already uploaded", asset.asset_name);
                 }
