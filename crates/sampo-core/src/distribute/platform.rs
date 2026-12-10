@@ -42,9 +42,7 @@ impl fmt::Display for Platform {
 /// `darwin` holds `win`, and `arm64` holds `arm`.
 fn classify(asset_name: &str, package_name: &str) -> Option<(Platform, bool)> {
     let name = asset_name.to_ascii_lowercase();
-    let stem = ARCHIVE_EXTENSIONS
-        .iter()
-        .find_map(|extension| name.strip_suffix(extension))?;
+    let stem = name.strip_suffix(archive_extension(&name)?)?;
     // A package named after a platform must not pass for one.
     let stem = stem
         .strip_prefix(&package_name.to_ascii_lowercase())
@@ -72,14 +70,51 @@ fn classify(asset_name: &str, package_name: &str) -> Option<(Platform, bool)> {
     Some((Platform { os, arch }, has("musl")))
 }
 
-/// A musl build loses to another build of its platform. Any other tie is an error.
-pub(super) fn archives_by_platform<'a>(
+pub(super) struct Archive<'a> {
+    pub platform: Platform,
+    pub name: &'a str,
+    pub url: &'a str,
+    pub sha256: &'a str,
+}
+
+/// One archive per platform the release serves, sorted by platform. With `os`, the archives
+/// of the other systems are left out before anything is asked of them.
+pub(super) fn archives<'a>(
     assets: &'a [Asset],
     package_name: &str,
+    os: Option<Os>,
+) -> Result<Vec<Archive<'a>>> {
+    archives_by_platform(assets, package_name, os)?
+        .into_iter()
+        .map(|(platform, asset)| {
+            Ok(Archive {
+                platform,
+                name: &asset.name,
+                url: &asset.url,
+                sha256: asset.sha256()?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn archive_extension(asset_name: &str) -> Option<&'static str> {
+    let name = asset_name.to_ascii_lowercase();
+    ARCHIVE_EXTENSIONS
+        .into_iter()
+        .find(|extension| name.ends_with(extension))
+}
+
+/// A musl build loses to another build of its platform. Any other tie is an error.
+fn archives_by_platform<'a>(
+    assets: &'a [Asset],
+    package_name: &str,
+    os: Option<Os>,
 ) -> Result<BTreeMap<Platform, &'a Asset>> {
     let mut candidates: BTreeMap<Platform, Vec<(&Asset, bool)>> = BTreeMap::new();
     for asset in assets {
-        if let Some((platform, musl)) = classify(&asset.name, package_name) {
+        if let Some((platform, musl)) = classify(&asset.name, package_name)
+            && os.is_none_or(|os| platform.os == os)
+        {
             candidates.entry(platform).or_default().push((asset, musl));
         }
     }
@@ -111,6 +146,7 @@ mod tests {
 
     fn asset(name: &str) -> Asset {
         serde_json::from_value(serde_json::json!({
+            "id": 1,
             "name": name,
             "browser_download_url": format!("https://example.com/{name}"),
         }))
@@ -205,7 +241,7 @@ mod tests {
             asset("sampo-github-action-0.23.0-x86_64-unknown-linux-gnu.tar.gz"),
         ];
 
-        let archives = archives_by_platform(&assets, "sampo-github-action").unwrap();
+        let archives = archives_by_platform(&assets, "sampo-github-action", None).unwrap();
 
         let names: Vec<(Platform, &str)> = archives
             .iter()
@@ -233,7 +269,7 @@ mod tests {
             asset("tool-x86_64-unknown-linux-gnu.tar.gz"),
         ];
 
-        let archives = archives_by_platform(&assets, "tool").unwrap();
+        let archives = archives_by_platform(&assets, "tool", None).unwrap();
 
         assert_eq!(
             archives[&platform(Os::Linux, Arch::X86_64)].name,
@@ -248,7 +284,7 @@ mod tests {
             asset("tool-x86_64-unknown-linux-gnu.zip"),
         ];
 
-        let error = archives_by_platform(&assets, "tool")
+        let error = archives_by_platform(&assets, "tool", None)
             .unwrap_err()
             .to_string();
 
@@ -256,6 +292,23 @@ mod tests {
             error.contains("several archives for Linux x86_64")
                 && error.contains("tool-x86_64-unknown-linux-gnu.zip"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn a_tie_on_another_system_does_not_stop_the_one_asked_for() {
+        let assets = [
+            asset("tool-x86_64-unknown-linux-gnu.tar.gz"),
+            asset("tool-aarch64-apple-darwin.tar.gz"),
+            asset("tool-aarch64-apple-darwin.zip"),
+        ];
+
+        assert!(archives_by_platform(&assets, "tool", None).is_err());
+        let linux = archives_by_platform(&assets, "tool", Some(Os::Linux)).unwrap();
+
+        assert_eq!(
+            linux.keys().collect::<Vec<_>>(),
+            [&platform(Os::Linux, Arch::X86_64)]
         );
     }
 }

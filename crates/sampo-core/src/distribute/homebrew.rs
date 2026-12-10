@@ -1,25 +1,134 @@
-use super::platform::{Arch, Os, Platform};
+use super::git_repo::{Credential, Manifest};
+use super::platform::{self, Arch, Archive, Os};
+use super::{Channel, Delivery, entry_binaries, metadata};
+use crate::config::HomebrewTap;
+use crate::errors::{Result, SampoError};
+use crate::types::PackageInfo;
 use std::fmt::Write;
 
-pub(super) struct Download<'a> {
-    pub platform: Platform,
-    pub url: &'a str,
-    pub sha256: &'a str,
+const TAP_TOKEN: &str = "HOMEBREW_TAP_TOKEN";
+
+pub(super) struct Tap<'a> {
+    package: &'a PackageInfo,
+    entry: &'a HomebrewTap,
+    formula: String,
+    binaries: Vec<String>,
 }
 
-pub(super) struct Formula<'a> {
-    pub name: &'a str,
-    pub description: Option<&'a str>,
-    pub homepage: &'a str,
-    pub version: &'a str,
-    pub license: Option<&'a str>,
+impl<'a> Tap<'a> {
+    pub fn new(entry: &'a HomebrewTap, package: &'a PackageInfo, context: &str) -> Result<Self> {
+        let formula = entry.name.clone().unwrap_or_else(|| package.name.clone());
+        if !is_formula_name(&formula) {
+            return Err(SampoError::Config(format!(
+                "{context}: '{formula}' is not a valid formula name: set name to lowercase letters and digits, in words joined by '-' or '_'"
+            )));
+        }
+        Ok(Self {
+            package,
+            entry,
+            formula,
+            binaries: entry_binaries(&entry.binaries, package, context)?,
+        })
+    }
+}
+
+impl Channel for Tap<'_> {
+    fn package(&self) -> &PackageInfo {
+        self.package
+    }
+
+    fn label(&self) -> String {
+        format!("Homebrew tap {}", self.entry.tap)
+    }
+
+    fn single_version(&self) -> Option<&'static str> {
+        Some("a formula")
+    }
+
+    fn receives(&self) -> String {
+        format!("Formula/{}.rb", self.formula)
+    }
+
+    fn feed(&self, delivery: &Delivery) -> Result<(bool, String)> {
+        let archives = platform::archives(&delivery.release.assets, &self.package.name, None)?;
+        if archives.is_empty() {
+            return Err(SampoError::Distribute(format!(
+                "the release {} holds no macOS or Linux archive. Sampo reads the platform from the asset name, as in {}-x86_64-apple-darwin.tar.gz",
+                delivery.tag, self.package.name
+            )));
+        }
+        let entry = self.entry;
+        let metadata = metadata(
+            &entry.description,
+            &entry.homepage,
+            &entry.license,
+            delivery.github,
+        )?;
+        let formula = Formula {
+            name: &self.formula,
+            description: metadata.description.as_deref(),
+            homepage: &metadata.homepage,
+            version: delivery.version,
+            license: metadata.license.as_deref(),
+            archives: &archives,
+            binaries: &self.binaries,
+        }
+        .render();
+
+        let path = self.receives();
+        if delivery.dry_run {
+            return Ok((
+                true,
+                format!("would push {path} unless the tap already holds it\n\n{formula}"),
+            ));
+        }
+        Manifest {
+            url: &tap_url(&entry.tap),
+            credential: Credential::Token(TAP_TOKEN),
+            branch: None,
+            files: &[(&path, &formula)],
+            declared_version,
+            version: delivery.version,
+            message: &format!("{} {}", self.formula, delivery.version),
+        }
+        .push(delivery.identity)
+    }
+}
+
+/// Expands `owner/repo` on the GitHub instance of the workflow. Anything else is a git URL already.
+fn tap_url(tap: &str) -> String {
+    let is_part = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    match tap.split_once('/') {
+        Some((owner, repo)) if is_part(owner) && is_part(repo) => {
+            let server = std::env::var("GITHUB_SERVER_URL")
+                .ok()
+                .filter(|url| !url.is_empty())
+                .unwrap_or_else(|| "https://github.com".to_string());
+            format!("{}/{owner}/{repo}.git", server.trim_end_matches('/'))
+        }
+        _ => tap.to_string(),
+    }
+}
+
+struct Formula<'a> {
+    name: &'a str,
+    description: Option<&'a str>,
+    homepage: &'a str,
+    version: &'a str,
+    license: Option<&'a str>,
     /// Sorted by platform.
-    pub downloads: &'a [Download<'a>],
-    pub binaries: &'a [String],
+    archives: &'a [Archive<'a>],
+    binaries: &'a [String],
 }
 
 impl Formula<'_> {
-    pub fn render(&self) -> String {
+    fn render(&self) -> String {
         let mut out = format!("class {} < Formula\n", class_name(self.name));
         if let Some(description) = self.description.map(tidy_description) {
             let _ = writeln!(out, "  desc {}", ruby_string(&description));
@@ -31,23 +140,23 @@ impl Formula<'_> {
         }
 
         for (os, block) in [(Os::MacOs, "on_macos"), (Os::Linux, "on_linux")] {
-            let mut downloads = self
-                .downloads
+            let mut archives = self
+                .archives
                 .iter()
-                .filter(|download| download.platform.os == os)
+                .filter(|archive| archive.platform.os == os)
                 .peekable();
-            if downloads.peek().is_none() {
+            if archives.peek().is_none() {
                 continue;
             }
             let _ = writeln!(out, "\n  {block} do");
-            for download in downloads {
-                let cpu = match download.platform.arch {
+            for archive in archives {
+                let cpu = match archive.platform.arch {
                     Arch::Arm64 => "on_arm",
                     Arch::X86_64 => "on_intel",
                 };
                 let _ = writeln!(out, "    {cpu} do");
-                let _ = writeln!(out, "      url {}", ruby_string(download.url));
-                let _ = writeln!(out, "      sha256 {}", ruby_string(download.sha256));
+                let _ = writeln!(out, "      url {}", ruby_string(archive.url));
+                let _ = writeln!(out, "      sha256 {}", ruby_string(archive.sha256));
                 let _ = writeln!(out, "    end");
             }
             let _ = writeln!(out, "  end");
@@ -68,7 +177,7 @@ impl Formula<'_> {
 }
 
 /// A subset of what Homebrew allows, which always gives a valid class name.
-pub(super) fn is_formula_name(name: &str) -> bool {
+fn is_formula_name(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_lowercase())
         && name.split(['-', '_']).all(|word| {
             !word.is_empty()
@@ -78,14 +187,7 @@ pub(super) fn is_formula_name(name: &str) -> bool {
         })
 }
 
-pub(super) fn is_binary_name(name: &str) -> bool {
-    name.starts_with(|first: char| first.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
-}
-
-pub(super) fn declared_version(formula: &str) -> Option<&str> {
+fn declared_version(formula: &str) -> Option<&str> {
     formula
         .lines()
         .find_map(|line| line.trim().strip_prefix("version \"")?.strip_suffix('"'))
@@ -141,15 +243,12 @@ fn ruby_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::distribute::platform::Platform;
 
-    fn download(
-        os: Os,
-        arch: Arch,
-        target: &'static str,
-        sha256: &'static str,
-    ) -> Download<'static> {
-        Download {
+    fn archive(os: Os, arch: Arch, target: &'static str, sha256: &'static str) -> Archive<'static> {
+        Archive {
             platform: Platform { os, arch },
+            name: "",
             url: Box::leak(
                 format!(
                     "https://github.com/bruits/sampo/releases/download/cargo-sampo-v0.25.0/sampo-0.25.0-{target}.tar.gz"
@@ -163,26 +262,26 @@ mod tests {
     #[test]
     fn renders_the_formula_of_a_real_release() {
         // The archives and digests of `cargo-sampo-v0.25.0`.
-        let downloads = [
-            download(
+        let archives = [
+            archive(
                 Os::MacOs,
                 Arch::Arm64,
                 "aarch64-apple-darwin",
                 "e062264a502ada4a747585b322023572b0b8812e0a4127ac6f1f030481ee986a",
             ),
-            download(
+            archive(
                 Os::MacOs,
                 Arch::X86_64,
                 "x86_64-apple-darwin",
                 "184be9e8ad722b03b44cf753753c7f67b492bd739e199689852a0f33be75e49d",
             ),
-            download(
+            archive(
                 Os::Linux,
                 Arch::Arm64,
                 "aarch64-unknown-linux-gnu",
                 "a8232aa7fc2a23b76e85dc999684929178b261f34ff85cfc577adea04eba22b0",
             ),
-            download(
+            archive(
                 Os::Linux,
                 Arch::X86_64,
                 "x86_64-unknown-linux-gnu",
@@ -195,7 +294,7 @@ mod tests {
             homepage: "https://github.com/bruits/sampo",
             version: "0.25.0",
             license: Some("MIT"),
-            downloads: &downloads,
+            archives: &archives,
             binaries: &["sampo".to_string()],
         };
 
@@ -243,7 +342,7 @@ end
 
     #[test]
     fn leaves_out_what_the_release_does_not_have() {
-        let downloads = [download(
+        let archives = [archive(
             Os::Linux,
             Arch::X86_64,
             "x86_64-unknown-linux-gnu",
@@ -255,7 +354,7 @@ end
             homepage: "https://example.com",
             version: "0.23.0",
             license: None,
-            downloads: &downloads,
+            archives: &archives,
             binaries: &["a".to_string(), "b".to_string()],
         }
         .render();
@@ -321,12 +420,20 @@ end
     }
 
     #[test]
-    fn accepts_only_plain_file_names_as_binaries() {
-        for name in ["sampo", "cargo-sampo", "g++", "tool.sh", "7z"] {
-            assert!(is_binary_name(name), "{name}");
-        }
-        for name in ["", "-rf", ".hidden", "bin/tool", "a b", "a\"b", "$(id)"] {
-            assert!(!is_binary_name(name), "{name}");
+    fn expands_only_an_owner_and_repository_pair() {
+        assert_eq!(
+            tap_url("bruits/homebrew-tap"),
+            "https://github.com/bruits/homebrew-tap.git"
+        );
+        for url in [
+            "https://gitlab.com/bruits/homebrew-tap.git",
+            "git@github.com:bruits/homebrew-tap.git",
+            "file:///srv/taps/bruits.git",
+            "/srv/tap",
+            "./tap",
+            "../taps/bruits",
+        ] {
+            assert_eq!(tap_url(url), url);
         }
     }
 

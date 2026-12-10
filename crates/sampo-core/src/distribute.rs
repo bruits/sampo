@@ -1,24 +1,23 @@
 //! Ships the binaries of released packages to the channels `[distribute]` names, from the
 //! published GitHub release of each version tag. Its assets carry their URL and sha256, so
-//! nothing is built or downloaded.
+//! nothing is built, and only a bucket has them downloaded.
 
+mod aur;
 mod git_repo;
 mod github;
 mod homebrew;
 mod platform;
+mod s3;
 
-use crate::config::HomebrewTap;
+use crate::adapters::spawn_error;
 use crate::errors::{Result, SampoError};
 use crate::release::resolve_config_package;
 use crate::types::{PackageInfo, Workspace};
 use crate::{Config, discover_workspace};
-use git_repo::Checkout;
 use github::{GitHub, Release};
-use homebrew::{Download, Formula};
 use semver::Version;
 use std::path::Path;
-
-const HOMEBREW_TAP_TOKEN: &str = "HOMEBREW_TAP_TOKEN";
+use std::process::{Command, Output};
 
 #[derive(Debug, Default)]
 pub struct DistributeOutput {
@@ -27,65 +26,70 @@ pub struct DistributeOutput {
     pub dry_run: bool,
 }
 
-struct HomebrewTarget<'a> {
-    package: &'a PackageInfo,
-    tap: &'a HomebrewTap,
-    formula: String,
-    binaries: Vec<String>,
+struct Delivery<'a> {
+    tag: &'a str,
+    version: &'a str,
+    release: &'a Release,
+    github: &'a GitHub,
+    identity: &'a [String],
+    dry_run: bool,
 }
 
-fn resolve_targets<'a>(
+trait Channel {
+    fn package(&self) -> &PackageInfo;
+
+    fn label(&self) -> String;
+
+    /// The file that holds one version, for a channel that cannot offer a pre-release beside
+    /// the stable version.
+    fn single_version(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn receives(&self) -> String;
+
+    /// Returns whether the channel changed, or would in a dry run, and what happened in words.
+    fn feed(&self, delivery: &Delivery) -> Result<(bool, String)>;
+}
+
+fn resolve_channels<'a>(
     config: &'a Config,
     workspace: &'a Workspace,
-) -> Result<Vec<HomebrewTarget<'a>>> {
-    config
-        .distribute_homebrew
-        .iter()
-        .enumerate()
-        .map(|(index, tap)| {
-            let context = format!("distribute.homebrew entry {}", index + 1);
-            let package = match (&tap.package, workspace.members.as_slice()) {
-                (Some(reference), _) => resolve_config_package(workspace, reference, &context)?,
-                (None, [only]) => only,
-                (None, _) => {
-                    return Err(SampoError::Config(format!(
-                        "{context}: package is required in a workspace of several packages"
-                    )));
-                }
-            };
+) -> Result<Vec<Box<dyn Channel + 'a>>> {
+    let package =
+        |reference: &Option<String>, context: &str| match (reference, workspace.members.as_slice())
+        {
+            (Some(reference), _) => resolve_config_package(workspace, reference, context),
+            (None, [only]) => Ok(only),
+            (None, _) => Err(SampoError::Config(format!(
+                "{context}: package is required in a workspace of several packages"
+            ))),
+        };
 
-            let formula = tap.name.clone().unwrap_or_else(|| package.name.clone());
-            if !homebrew::is_formula_name(&formula) {
-                return Err(SampoError::Config(format!(
-                    "{context}: '{formula}' is not a valid formula name: set name to lowercase letters and digits, in words joined by '-' or '_'"
-                )));
-            }
-            let binaries = if tap.binaries.is_empty() {
-                vec![package.name.clone()]
-            } else {
-                tap.binaries.clone()
-            };
-            if let Some(binary) = binaries.iter().find(|name| !homebrew::is_binary_name(name)) {
-                return Err(SampoError::Config(format!(
-                    "{context}: '{binary}' is not a valid binary name: set binaries to the file names of the executables, made of letters, digits, '.', '_', '+' and '-'"
-                )));
-            }
-
-            Ok(HomebrewTarget {
-                package,
-                tap,
-                formula,
-                binaries,
-            })
-        })
-        .collect()
+    let mut channels: Vec<Box<dyn Channel + 'a>> = Vec::new();
+    for (index, entry) in config.distribute_homebrew.iter().enumerate() {
+        let context = format!("distribute.homebrew entry {}", index + 1);
+        let package = package(&entry.package, &context)?;
+        channels.push(Box::new(homebrew::Tap::new(entry, package, &context)?));
+    }
+    for (index, entry) in config.distribute_aur.iter().enumerate() {
+        let context = format!("distribute.aur entry {}", index + 1);
+        let package = package(&entry.package, &context)?;
+        channels.push(Box::new(aur::Package::new(entry, package, &context)?));
+    }
+    for (index, entry) in config.distribute_s3.iter().enumerate() {
+        let context = format!("distribute.s3 entry {}", index + 1);
+        let package = package(&entry.package, &context)?;
+        channels.push(Box::new(s3::Bucket::new(entry, package, &context)?));
+    }
+    Ok(channels)
 }
 
 /// Lets a wrong `[distribute]` entry fail a run before it publishes anything.
 pub fn check_distribute_config(root: &Path) -> Result<()> {
     let workspace = discover_workspace(root)?;
     let config = Config::load(&workspace.root)?;
-    resolve_targets(&config, &workspace).map(|_| ())
+    resolve_channels(&config, &workspace).map(|_| ())
 }
 
 /// Feeds each channel with the releases of `tags`, or of the tags at HEAD when `tags` is empty.
@@ -94,12 +98,12 @@ pub fn check_distribute_config(root: &Path) -> Result<()> {
 pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<DistributeOutput> {
     let workspace = discover_workspace(root)?;
     let config = Config::load(&workspace.root)?;
-    let targets = resolve_targets(&config, &workspace)?;
+    let channels = resolve_channels(&config, &workspace)?;
     let mut output = DistributeOutput {
         tags: Vec::new(),
         dry_run,
     };
-    if targets.is_empty() {
+    if channels.is_empty() {
         println!("No release to distribute: .sampo/config.toml has no [distribute] channel.");
         return Ok(output);
     }
@@ -109,15 +113,17 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
     } else {
         tags.to_vec()
     };
-    let releases: Vec<(&String, String, Vec<&HomebrewTarget>)> = candidates
+    let releases: Vec<(&String, String, Vec<&dyn Channel>)> = candidates
         .iter()
         .filter_map(|tag| {
             let (name, version) = config.parse_tag(tag)?;
-            let matching: Vec<&HomebrewTarget> = targets
+            let matching: Vec<&dyn Channel> = channels
                 .iter()
-                .filter(|target| {
-                    target.package.name == name
-                        && config.build_tag_name(target.package.kind, &name, &version) == *tag
+                .map(Box::as_ref)
+                .filter(|channel| {
+                    let package = channel.package();
+                    package.name == name
+                        && config.build_tag_name(package.kind, &name, &version) == *tag
                 })
                 .collect();
             (!matching.is_empty()).then_some((tag, version, matching))
@@ -140,33 +146,38 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
     let github = GitHub::new(&workspace.root, &config)?;
     let identity = git_repo::identity(&workspace.root);
     let mut failures = Vec::new();
-    for (tag, version, targets) in releases {
+    for (tag, version, channels) in releases {
         println!("Distributing {tag}");
 
-        if Version::parse(&version).is_ok_and(|version| !version.pre.is_empty()) {
-            for target in targets {
-                println!(
-                    "  - Homebrew tap {}: skipped, as a formula holds one version and {version} is a pre-release",
-                    target.tap.tap
-                );
-            }
-            continue;
-        }
-
-        let release = github.release(tag);
+        let pre_release = Version::parse(&version).is_ok_and(|version| !version.pre.is_empty());
+        // Read once, and only when a channel takes the release.
+        let mut release = None;
         let mut reached_a_channel = false;
-        for target in targets {
-            let channel = format!("Homebrew tap {}", target.tap.tap);
-            let outcome = match &release {
-                Ok(Some(release)) => {
-                    feed_tap(target, tag, &version, release, &github, &identity, dry_run)
-                        .map_err(|error| error.to_string())
-                }
+        for channel in channels {
+            let label = channel.label();
+            if pre_release && let Some(file) = channel.single_version() {
+                println!(
+                    "  - {label}: skipped, as {file} holds one version and {version} is a pre-release"
+                );
+                continue;
+            }
+
+            let outcome = match release.get_or_insert_with(|| github.release(tag)) {
+                Ok(Some(release)) => channel
+                    .feed(&Delivery {
+                        tag,
+                        version: &version,
+                        release,
+                        github: &github,
+                        identity: &identity,
+                        dry_run,
+                    })
+                    .map_err(|error| error.to_string()),
                 Ok(None) if dry_run => Ok((
                     true,
                     format!(
-                        "would receive Formula/{}.rb once the GitHub release is published",
-                        target.formula
+                        "would receive {} once the GitHub release is published",
+                        channel.receives()
                     ),
                 )),
                 Ok(None) => Err(format!(
@@ -174,7 +185,7 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
                     if github.has_token() {
                         ""
                     } else {
-                        " If the repository is private, its releases need GITHUB_TOKEN or GH_TOKEN to be read, and Homebrew cannot download their archives."
+                        " If the repository is private, its releases need GITHUB_TOKEN or GH_TOKEN to be read."
                     }
                 )),
                 Err(error) => Err(error.to_string()),
@@ -182,11 +193,11 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
             match outcome {
                 Ok((changed, outcome)) => {
                     reached_a_channel |= changed;
-                    println!("  - {channel}: {outcome}");
+                    println!("  - {label}: {outcome}");
                 }
                 Err(error) => {
-                    println!("  - {channel}: failed");
-                    failures.push(format!("{tag} to {channel}: {error}"));
+                    println!("  - {label}: failed");
+                    failures.push(format!("{tag} to {label}: {error}"));
                 }
             }
         }
@@ -204,131 +215,83 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
     Ok(output)
 }
 
-/// Returns whether the tap changed, or would in a dry run, and what happened in words.
-fn feed_tap(
-    target: &HomebrewTarget,
-    tag: &str,
-    version: &str,
-    release: &Release,
-    github: &GitHub,
-    identity: &[String],
-    dry_run: bool,
-) -> Result<(bool, String)> {
-    let formula = render_formula(target, tag, version, release, github)?;
-    let path = format!("Formula/{}.rb", target.formula);
-    if dry_run {
-        return Ok((
-            true,
-            format!("would push {path} unless the tap already holds it\n\n{formula}"),
-        ));
-    }
-
-    let checkout = Checkout::clone(&tap_url(&target.tap.tap), HOMEBREW_TAP_TOKEN)?;
-    // An older release, distributed late, must not take the tap backwards.
-    let current = checkout.read(&path);
-    if let Some(current) = current.as_deref().and_then(homebrew::declared_version)
-        && let (Ok(current), Ok(new)) = (Version::parse(current), Version::parse(version))
-        && current > new
-    {
-        return Ok((
-            false,
-            format!("left alone, as it already holds the newer {current}"),
-        ));
-    }
-
-    let message = format!("{} {version}", target.formula);
-    Ok(
-        if checkout.push(&[(&path, &formula)], &message, identity)? {
-            (true, format!("pushed {path}"))
-        } else {
-            (false, "already up to date".to_string())
-        },
-    )
-}
-
-fn render_formula(
-    target: &HomebrewTarget,
-    tag: &str,
-    version: &str,
-    release: &Release,
-    github: &GitHub,
-) -> Result<String> {
-    let archives = platform::archives_by_platform(&release.assets, &target.package.name)?;
-    if archives.is_empty() {
-        return Err(SampoError::Distribute(format!(
-            "the release {tag} holds no macOS or Linux archive. Sampo reads the platform from the asset name, as in {}-x86_64-apple-darwin.tar.gz",
-            target.package.name
+fn entry_binaries(
+    binaries: &[String],
+    package: &PackageInfo,
+    context: &str,
+) -> Result<Vec<String>> {
+    let binaries = if binaries.is_empty() {
+        vec![package.name.clone()]
+    } else {
+        binaries.to_vec()
+    };
+    if let Some(binary) = binaries.iter().find(|name| !is_binary_name(name)) {
+        return Err(SampoError::Config(format!(
+            "{context}: '{binary}' is not a valid binary name: set binaries to the file names of the executables, made of letters, digits, '.', '_', '+' and '-'"
         )));
     }
-    let downloads = archives
-        .into_iter()
-        .map(|(platform, asset)| {
-            Ok(Download {
-                platform,
-                url: &asset.url,
-                sha256: asset.sha256()?,
-            })
-        })
-        .collect::<Result<Vec<Download>>>()?;
-
-    let tap = target.tap;
-    let (description, homepage, license) = match (&tap.description, &tap.homepage, &tap.license) {
-        (Some(description), Some(homepage), Some(license)) => (
-            Some(description.clone()),
-            homepage.clone(),
-            Some(license.clone()),
-        ),
-        _ => {
-            let repository = github.repository()?;
-            let license = tap
-                .license
-                .clone()
-                .or_else(|| repository.license().map(str::to_string));
-            let filled = |value: Option<String>| value.filter(|text| !text.trim().is_empty());
-            (
-                tap.description
-                    .clone()
-                    .or_else(|| filled(repository.description)),
-                tap.homepage
-                    .clone()
-                    .or_else(|| filled(repository.homepage))
-                    .unwrap_or(repository.html_url),
-                license,
-            )
-        }
-    };
-
-    Ok(Formula {
-        name: &target.formula,
-        description: description.as_deref(),
-        homepage: &homepage,
-        version,
-        license: license.as_deref(),
-        downloads: &downloads,
-        binaries: &target.binaries,
-    }
-    .render())
+    Ok(binaries)
 }
 
-/// Expands `owner/repo` on the GitHub instance of the workflow. Anything else is a git URL already.
-fn tap_url(tap: &str) -> String {
-    let is_part = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('.')
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    };
-    match tap.split_once('/') {
-        Some((owner, repo)) if is_part(owner) && is_part(repo) => {
-            let server = std::env::var("GITHUB_SERVER_URL")
-                .ok()
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| "https://github.com".to_string());
-            format!("{}/{owner}/{repo}.git", server.trim_end_matches('/'))
-        }
-        _ => tap.to_string(),
+fn is_binary_name(name: &str) -> bool {
+    name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+}
+
+struct Metadata {
+    description: Option<String>,
+    homepage: String,
+    license: Option<String>,
+}
+
+fn metadata(
+    description: &Option<String>,
+    homepage: &Option<String>,
+    license: &Option<String>,
+    github: &GitHub,
+) -> Result<Metadata> {
+    if let (Some(description), Some(homepage), Some(license)) = (description, homepage, license) {
+        return Ok(Metadata {
+            description: Some(description.clone()),
+            homepage: homepage.clone(),
+            license: Some(license.clone()),
+        });
     }
+
+    let repository = github.repository()?;
+    let filled = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
+    Ok(Metadata {
+        description: description
+            .clone()
+            .or_else(|| filled(&repository.description)),
+        homepage: homepage
+            .clone()
+            .or_else(|| filled(&repository.homepage))
+            .unwrap_or_else(|| repository.html_url.clone()),
+        license: license
+            .clone()
+            .or_else(|| repository.license().map(str::to_string)),
+    })
+}
+
+fn run(command: &mut Command, action: &str) -> Result<Output> {
+    let output = command.output().map_err(|error| {
+        spawn_error(error, || {
+            SampoError::Distribute(format!(
+                "{} not found in PATH; install it to distribute releases",
+                command.get_program().to_string_lossy()
+            ))
+        })
+    })?;
+    if !output.status.success() {
+        return Err(SampoError::Distribute(format!(
+            "{action} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -336,20 +299,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expands_only_an_owner_and_repository_pair() {
-        assert_eq!(
-            tap_url("bruits/homebrew-tap"),
-            "https://github.com/bruits/homebrew-tap.git"
-        );
-        for url in [
-            "https://gitlab.com/bruits/homebrew-tap.git",
-            "git@github.com:bruits/homebrew-tap.git",
-            "file:///srv/taps/bruits.git",
-            "/srv/tap",
-            "./tap",
-            "../taps/bruits",
-        ] {
-            assert_eq!(tap_url(url), url);
+    fn accepts_only_plain_file_names_as_binaries() {
+        for name in ["sampo", "cargo-sampo", "g++", "tool.sh", "7z"] {
+            assert!(is_binary_name(name), "{name}");
+        }
+        for name in ["", "-rf", ".hidden", "bin/tool", "a b", "a\"b", "$(id)"] {
+            assert!(!is_binary_name(name), "{name}");
         }
     }
 }

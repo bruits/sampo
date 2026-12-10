@@ -409,7 +409,7 @@ fn execute_operations(
     let mut released = false;
 
     // A wrong `[distribute]` entry fails here, while nothing is published yet.
-    let distributes = !repo_config.distribute_homebrew.is_empty();
+    let distributes = repo_config.distributes();
     if distributes && matches!(config.mode, Mode::Auto | Mode::Publish) {
         sampo::check_distribute_config(workspace)?;
     }

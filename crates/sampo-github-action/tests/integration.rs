@@ -1039,7 +1039,7 @@ fn test_a_failed_publish_still_completes_the_releases_at_head() {
 }
 
 #[cfg(unix)]
-const PUBLISHED_WITH_AN_ARCHIVE: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"assets":[{"name":"foo-0.1.0-aarch64-apple-darwin.tar.gz","state":"uploaded","browser_download_url":"https://example.com/foo-0.1.0-aarch64-apple-darwin.tar.gz","digest":"sha256:e062264a502ada4a747585b322023572b0b8812e0a4127ac6f1f030481ee986a"}]}"#;
+const PUBLISHED_WITH_AN_ARCHIVE: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"assets":[{"id":10,"name":"foo-0.1.0-aarch64-apple-darwin.tar.gz","state":"uploaded","browser_download_url":"https://example.com/foo-0.1.0-aarch64-apple-darwin.tar.gz","digest":"sha256:e062264a502ada4a747585b322023572b0b8812e0a4127ac6f1f030481ee986a"}]}"#;
 
 #[cfg(unix)]
 struct Distribution {
