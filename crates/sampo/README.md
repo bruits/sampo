@@ -296,7 +296,7 @@ Lists the channels `sampo distribute` sends each release to. Each channel is an 
 
 Homebrew and AUR entries also take the following keys:
 
-`binaries`: The executables to install from the archives (default: one, named after the package).
+`binaries`: The executables to install, which must sit at the root of the archive or in its only top-level directory (default: one, named after the package).
 
 `description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
 
