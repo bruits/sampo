@@ -223,11 +223,7 @@ impl GitHubClient {
         let head_filter = if status == 422 && error_text.contains("A pull request already exists") {
             let owner = self.repo.split('/').next().unwrap_or("");
             Some(format!("{}:{}", owner, head_branch))
-        } else if status == 409
-            && error_text
-                .to_ascii_lowercase()
-                .contains("pull request already exists")
-        {
+        } else if status == 409 && error_text.contains("pull request already exists") {
             Some(head_branch.to_string())
         } else {
             None
@@ -261,16 +257,18 @@ impl GitHubClient {
         body: &str,
         head_filter: &str,
     ) -> Result<()> {
-        let mut list_url = Url::parse(&format!("{}/repos/{}/pulls", self.api_url, self.repo))
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-list-prs".to_string(),
-                message: format!("Invalid PR list URL: {}", e),
-            })?;
-        list_url
-            .query_pairs_mut()
-            .append_pair("state", "open")
-            .append_pair("head", head_filter)
-            .append_pair("base", base_branch);
+        let list_url = Url::parse_with_params(
+            &format!("{}/repos/{}/pulls", self.api_url, self.repo),
+            [
+                ("state", "open"),
+                ("head", head_filter),
+                ("base", base_branch),
+            ],
+        )
+        .map_err(|e| ActionError::SampoCommandFailed {
+            operation: "github-list-prs".to_string(),
+            message: format!("Invalid PR list URL: {}", e),
+        })?;
 
         let response = send(
             self.request(Method::GET, list_url.as_str()),
@@ -717,127 +715,150 @@ fn parse_json<T: DeserializeOwned>(response: Response, operation: &str, what: &s
 mod tests {
     use super::*;
 
-    fn serve_pr_responses(
-        replies: Vec<(&'static str, &'static str)>,
-    ) -> (GitHubClient, std::thread::JoinHandle<Vec<String>>) {
+    /// A GitHub API stand-in that answers each request with the next of `replies`, then refuses
+    /// connections. Records each request as `METHOD target`, followed by its body if it has one.
+    fn serve_api(
+        replies: &[(&str, &str)],
+    ) -> (GitHubClient, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let api_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let mut requests = Vec::new();
-            for (status, body) in replies {
-                let (mut stream, _) = listener.accept().unwrap();
+        let client = GitHubClient {
+            client: Client::new(),
+            api_url: format!("http://{}", listener.local_addr().unwrap()),
+            repo: "owner/repo".into(),
+            token: "token".into(),
+        };
+        let replies: Vec<(String, String)> = replies
+            .iter()
+            .map(|&(status, body)| (status.to_string(), body.to_string()))
+            .collect();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for ((status, body), mut stream) in
+                replies.into_iter().zip(listener.incoming().flatten())
+            {
                 let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                requests.push(line);
-                let mut length = 0;
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut content_length = 0;
                 loop {
                     let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header == "\r\n" {
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
                         break;
                     }
                     if let Some((name, value)) = header.split_once(':')
                         && name.eq_ignore_ascii_case("content-length")
                     {
-                        length = value.trim().parse().unwrap();
+                        content_length = value.trim().parse().unwrap_or(0);
                     }
                 }
-                let mut request_body = vec![0; length];
-                reader.read_exact(&mut request_body).unwrap();
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                let mut body_bytes = vec![0; content_length];
+                let _ = reader.read_exact(&mut body_bytes);
+                let mut request = request_line.split_whitespace().take(2).collect::<Vec<_>>();
+                let request_body = String::from_utf8_lossy(&body_bytes);
+                if !request_body.is_empty() {
+                    request.push(&request_body);
+                }
+                recorded.lock().unwrap().push(request.join(" "));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
             }
-            requests
         });
-        let client = GitHubClient {
-            client: Client::new(),
-            api_url,
-            repo: "owner/repo".into(),
-            token: "token".into(),
-        };
-        (client, server)
+        (client, requests)
     }
 
-    const MATCHING_PRS: &str = r#"[{"number":1,"head":{"ref":"release/main","repo":{"full_name":"other/repo"}},"base":{"ref":"main"}},{"number":2,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}]"#;
+    /// Open PRs that share the release PR's head or base, but not both, or come from a fork.
+    const OTHER_PRS: &str = r#"{"number":1,"head":{"ref":"release/main","repo":{"full_name":"other/repo"}},"base":{"ref":"main"}},{"number":3,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"next"}},{"number":4,"head":{"ref":"release/next","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}"#;
+    const RELEASE_PR: &str = r#"{"number":2,"head":{"ref":"release/main","repo":{"full_name":"owner/repo"}},"base":{"ref":"main"}}"#;
     const UPDATED_PR: &str = r#"{"number":2,"html_url":"https://example.com/2"}"#;
+    const CREATE_REQUEST: &str = r#"POST /repos/owner/repo/pulls {"title":"title","head":"release/main","base":"main","body":"body"}"#;
+    const UPDATE_REQUEST: &str =
+        r#"PATCH /repos/owner/repo/pulls/2 {"title":"title","body":"body"}"#;
 
     #[test]
     fn forgejo_duplicate_updates_only_the_matching_pr() {
-        let (client, server) = serve_pr_responses(vec![
+        let (client, requests) = serve_api(&[
             (
                 "409 Conflict",
                 r#"{"message":"pull request already exists for these targets"}"#,
             ),
-            ("200 OK", MATCHING_PRS),
+            ("200 OK", &format!("[{OTHER_PRS},{RELEASE_PR}]")),
             ("200 OK", UPDATED_PR),
         ]);
         client
             .ensure_pull_request("release/main", "main", "title", "body")
             .unwrap();
-        let requests = server.join().unwrap();
-        assert!(
-            requests[1].contains("head=release%2Fmain"),
-            "{}",
-            requests[1]
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=release%2Fmain&base=main",
+                UPDATE_REQUEST,
+            ]
         );
-        assert!(requests[1].contains("base=main"), "{}", requests[1]);
-        assert!(requests[2].starts_with("PATCH /repos/owner/repo/pulls/2 "));
     }
 
     #[test]
     fn github_duplicate_updates_the_matching_pr() {
-        let (client, server) = serve_pr_responses(vec![
+        let (client, requests) = serve_api(&[
             (
                 "422 Unprocessable Entity",
                 r#"{"message":"A pull request already exists"}"#,
             ),
-            ("200 OK", MATCHING_PRS),
+            ("200 OK", &format!("[{OTHER_PRS},{RELEASE_PR}]")),
             ("200 OK", UPDATED_PR),
         ]);
         client
             .ensure_pull_request("release/main", "main", "title", "body")
             .unwrap();
-        let requests = server.join().unwrap();
-        assert!(
-            requests[1].contains("head=owner%3Arelease%2Fmain"),
-            "{}",
-            requests[1]
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=owner%3Arelease%2Fmain&base=main",
+                UPDATE_REQUEST,
+            ]
         );
-        assert!(requests[1].contains("base=main"), "{}", requests[1]);
-        assert!(requests[2].starts_with("PATCH /repos/owner/repo/pulls/2 "));
     }
 
     #[test]
     fn unrelated_conflict_is_an_error() {
-        let (client, server) =
-            serve_pr_responses(vec![("409 Conflict", r#"{"message":"branch is locked"}"#)]);
+        let (client, requests) =
+            serve_api(&[("409 Conflict", r#"{"message":"branch is locked"}"#)]);
         let error = client
             .ensure_pull_request("release/main", "main", "title", "body")
             .unwrap_err();
         assert!(error.to_string().contains("branch is locked"));
-        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(*requests.lock().unwrap(), [CREATE_REQUEST]);
     }
 
     #[test]
     fn missing_matching_pr_is_an_error() {
-        let (client, server) = serve_pr_responses(vec![
+        let (client, requests) = serve_api(&[
             (
                 "409 Conflict",
                 r#"{"message":"pull request already exists"}"#,
             ),
-            (
-                "200 OK",
-                r#"[{"number":1,"head":{"ref":"release/main","repo":{"full_name":"other/repo"}},"base":{"ref":"main"}}]"#,
-            ),
+            ("200 OK", &format!("[{OTHER_PRS}]")),
         ]);
         let error = client
             .ensure_pull_request("release/main", "main", "title", "body")
             .unwrap_err();
         assert!(error.to_string().contains("No matching open PR"));
-        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                CREATE_REQUEST,
+                "GET /repos/owner/repo/pulls?state=open&head=release%2Fmain&base=main",
+            ]
+        );
     }
 
     #[test]
