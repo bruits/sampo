@@ -21,6 +21,10 @@ pub enum ActionError {
     ReleaseIncomplete { failures: Vec<String> },
     #[error("GitHub credentials not available: GITHUB_REPOSITORY and GITHUB_TOKEN must be set")]
     GitHubCredentialsNotAvailable,
+    #[error(
+        "GitLab configuration not available: CI_PROJECT_PATH, CI_API_V4_URL, and GITLAB_TOKEN must be set"
+    )]
+    GitLabCredentialsNotAvailable,
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Sampo error: {0}")]

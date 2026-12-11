@@ -10,20 +10,6 @@ use std::time::Duration;
 const ASSET_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Serialize)]
-struct CreatePullRequestPayload {
-    title: String,
-    head: String,
-    base: String,
-    body: String,
-}
-
-#[derive(Debug, Serialize)]
-struct UpdatePullRequestPayload {
-    title: String,
-    body: String,
-}
-
-#[derive(Debug, Serialize)]
 struct CreateReleasePayload {
     tag_name: String,
     name: String,
@@ -36,12 +22,6 @@ struct CreateReleasePayload {
 struct GraphQLRequest {
     query: String,
     variables: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct PullRequest {
-    number: u64,
-    html_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,124 +136,6 @@ impl GitHubClient {
             .header("Authorization", self.auth_header())
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-    }
-
-    /// Create or update a GitHub Pull Request
-    pub fn ensure_pull_request(
-        &self,
-        head_branch: &str,
-        base_branch: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<()> {
-        let api_url = format!("{}/repos/{}/pulls", self.api_url, self.repo);
-
-        println!("Creating/updating PR: {} <- {}", base_branch, head_branch);
-
-        let payload = CreatePullRequestPayload {
-            title: title.to_string(),
-            head: head_branch.to_string(),
-            base: base_branch.to_string(),
-            body: body.to_string(),
-        };
-
-        // Try to create the PR
-        let response = send(
-            self.request(Method::POST, &api_url).json(&payload),
-            "github-create-pr",
-            &format!("HTTP request to {} failed", api_url),
-        )?;
-
-        if response.status().is_success() {
-            let pr: PullRequest =
-                parse_json(response, "github-create-pr", "successful PR response")?;
-
-            println!("PR created successfully: {}", pr.html_url);
-            return Ok(());
-        }
-
-        // Handle error responses
-        let status = response.status();
-        let error_text = response
-            .text()
-            .map_err(|e| ActionError::SampoCommandFailed {
-                operation: "github-create-pr".to_string(),
-                message: format!("Failed to read error response body: {}", e),
-            })?;
-
-        // Check if PR already exists
-        if status == 422 && error_text.contains("A pull request already exists") {
-            println!("PR already exists, attempting to update...");
-            return self.find_and_update_existing_pr(head_branch, title, body);
-        }
-
-        // Return the GitHub API error with context
-        Err(ActionError::SampoCommandFailed {
-            operation: "github-create-pr".to_string(),
-            message: format!(
-                "GitHub API error for {}: {} (status {})",
-                self.repo, error_text, status
-            ),
-        })
-    }
-
-    fn find_and_update_existing_pr(
-        &self,
-        head_branch: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<()> {
-        let owner = self.repo.split('/').next().unwrap_or("");
-        let list_url = format!(
-            "{}/repos/{}/pulls?state=open&head={}:{}",
-            self.api_url, self.repo, owner, head_branch
-        );
-
-        let response = send(
-            self.request(Method::GET, &list_url),
-            "github-list-prs",
-            &format!("HTTP request to {} failed", list_url),
-        )?;
-        let response = check_status(response, "github-list-prs", |status, error_text| {
-            format!("Failed to list PRs ({}): {}", status, error_text)
-        })?;
-
-        let prs: Vec<PullRequest> = parse_json(response, "github-list-prs", "PR list response")?;
-
-        if let Some(pr) = prs.first() {
-            println!("Found existing PR #{}, updating...", pr.number);
-            self.update_pull_request(pr.number, title, body)
-        } else {
-            println!("No open PR found for {}:{}", self.repo, head_branch);
-            Ok(())
-        }
-    }
-
-    /// Update an existing Pull Request
-    fn update_pull_request(&self, pr_number: u64, title: &str, body: &str) -> Result<()> {
-        let api_url = format!("{}/repos/{}/pulls/{}", self.api_url, self.repo, pr_number);
-
-        let payload = UpdatePullRequestPayload {
-            title: title.to_string(),
-            body: body.to_string(),
-        };
-
-        let response = send(
-            self.request(Method::PATCH, &api_url).json(&payload),
-            "github-update-pr",
-            "HTTP request failed",
-        )?;
-        let response = check_status(response, "github-update-pr", |status, error_text| {
-            format!(
-                "Failed to update PR #{} ({}): {}",
-                pr_number, status, error_text
-            )
-        })?;
-
-        let pr: PullRequest = parse_json(response, "github-update-pr", "PR response")?;
-
-        println!("PR updated successfully: {}", pr.html_url);
-        Ok(())
     }
 
     /// Create a GitHub Release for a tag, or return the published one it already has.
@@ -662,19 +524,6 @@ mod tests {
 
     #[test]
     fn test_payload_serialization() {
-        let pr_payload = CreatePullRequestPayload {
-            title: "Test PR with \"quotes\" and \n newlines".to_string(),
-            head: "feature-branch".to_string(),
-            base: "main".to_string(),
-            body: "This is a test body\nwith multiple lines\nand \"quoted\" text.".to_string(),
-        };
-
-        let json =
-            serde_json::to_string(&pr_payload).expect("PR payload should serialize to valid JSON");
-        // Verify that serde_json properly escapes the content
-        assert!(json.contains("Test PR with \\\"quotes\\\" and \\n newlines"));
-        assert!(json.contains("with multiple lines\\nand \\\"quoted\\\" text"));
-
         let release_payload = CreateReleasePayload {
             tag_name: "v1.0.0".to_string(),
             name: "v1.0.0".to_string(),
