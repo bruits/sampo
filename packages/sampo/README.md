@@ -1,8 +1,10 @@
 # Sampo
 
-Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries. Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries. Not sure what Sampo is? Don't know where to start? Check out Sampo's [repository](https://github.com/bruits/sampo).
 
-Not sure what Sampo is? Don't know where to start? Check out Sampo's [repository](https://github.com/bruits/sampo).
+Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+
+Sampo can also distribute your binaries to [Homebrew](https://brew.sh) taps, the [AUR](https://aur.archlinux.org), S3-compatible buckets... And more [coming soon](https://github.com/bruits/sampo/issues/404)!
 
 ## Development
 

@@ -87,9 +87,7 @@ Example:
 
 ### Distributing binaries
 
-With a [`[distribute]` section](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#distribute-section) in `.sampo/config.toml`, the `auto` and `publish` commands send each release to its channels once its GitHub Release is complete, so set `create-github-release` and `release-assets` too. When `create-github-release` lists packages, only those are distributed. An invalid `[distribute]` entry fails the run before anything is published, and rerunning the job retries the channels that failed.
-
-A Homebrew tap is another repository, where the workflow's `GITHUB_TOKEN` cannot push. Create a token limited to the tap with write access to its contents, such as a fine-grained personal access token, and pass it as `HOMEBREW_TAP_TOKEN`:
+With a [`[distribute]` section](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#distribute-section) in `.sampo/config.toml`, the `auto` and `publish` commands send each release to its channels once its GitHub Release is complete, so set `create-github-release` and `release-assets` too. Each channel reads its credentials from the environment:
 
 ```yaml
 - uses: bruits/sampo/crates/sampo-github-action@main
@@ -98,20 +96,20 @@ A Homebrew tap is another repository, where the workflow's `GITHUB_TOKEN` cannot
     release-assets: dist/{{crate}}-{{version}}-*.tar.gz
   env:
     GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    # Homebrew tap
     HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-```
-
-The other channels read their credentials from the environment too. The AUR takes the SSH private key of your AUR account as `AUR_SSH_PRIVATE_KEY`, and a bucket takes the credentials of the AWS CLI, a tool GitHub-hosted runners have installed:
-
-```yaml
-  env:
+    # AUR
     AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+    # S3-compatible bucket
     AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
     AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
     AWS_DEFAULT_REGION: us-east-1
 ```
 
-When another step or job creates the GitHub Releases after Sampo has published, run the action again with `command: distribute` once they exist. It distributes the releases of the tags on the checked-out commit, whatever branch or tag triggered the run. The checkout needs its tags (`fetch-depth: 0` or `fetch-tags: true`).
+> [!IMPORTANT]
+> A Homebrew tap is another repository, where the workflow's `GITHUB_TOKEN` cannot push. Create a fine-grained personal access token limited to the tap, with write access to its contents, and pass it as `HOMEBREW_TAP_TOKEN`.
+
+If another step or job creates the GitHub Releases, run the action again after it with `command: distribute`, on a checkout that has its tags (`fetch-depth: 0` or `fetch-tags: true`).
 
 ### Using outputs to conditionally run steps
 

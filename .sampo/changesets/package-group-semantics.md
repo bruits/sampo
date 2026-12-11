@@ -4,4 +4,4 @@ cargo/sampo-core: minor
 cargo/sampo-github-action: minor
 ---
 
-**⚠️ breaking change:** Changed `fixed` groups, and Maven modules that inherit their parent's version, so that a member released only because a package outside its group changed gets a patch, like any dependent, instead of that package's bump level. A package can now belong to several `fixed` and `linked` groups, and when a group raises a package above its own changesets, the package's changelog says which kind of group raised it, `automatic_entries = "collapse"` included.
+**⚠️ breaking change:** A `fixed` group no longer takes the bump level of a package outside it. A member released only because such a package changed now gets a patch, like any dependent. A package can also belong to several `fixed` and `linked` groups, and its changelog says when a group raised it above its own changesets.

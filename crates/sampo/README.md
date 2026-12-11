@@ -1,6 +1,10 @@
 # Sampo
 
-Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries. Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+Automate changelogs, versioning, and publishing—even for monorepos across multiple package registries.
+
+Currently supported ecosystems: Rust ([Crates](https://crates.io)), JavaScript/TypeScript ([npm](https://www.npmjs.com)), Elixir/Gleam/Erlang ([Hex](https://hex.pm)), Python ([PyPI](https://pypi.org)), PHP ([Packagist](https://packagist.org)), Java ([Maven Central](https://central.sonatype.com)), Ruby ([RubyGems](https://rubygems.org))... And more [coming soon](https://github.com/bruits/sampo/issues/104)!
+
+Sampo can also distribute your binaries to [Homebrew](https://brew.sh) taps, the [AUR](https://aur.archlinux.org), S3-compatible buckets... And more [coming soon](https://github.com/bruits/sampo/issues/404)!
 
 **In a nutshell,** Sampo is a CLI, a GitHub App, and a GitHub Action, that automatically detects packages in your repository, and uses changesets (markdown files describing changes explicitly) to bump versions (in SemVer format), generate changelogs (human-readable files listing changes), and publish packages (to their respective registries). It's designed to be easy to opt-in and opt-out, with minimal configuration required, sensible defaults, and no assumptions/constraints on your workflow (except using SemVer).
 
@@ -125,13 +129,13 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 
 #### 4. Distribute binaries
 
-If your packages ship binaries, run `sampo distribute` to send each release to the channels of the [`[distribute]` section](#distribute-section), such as a Homebrew tap, the AUR, or an S3-compatible bucket. Sampo takes the archives and their checksums from the GitHub Release of each version tag on the current commit. Set `GITHUB_TOKEN` or `GH_TOKEN` to stay clear of GitHub's anonymous rate limit. A channel that already holds the release is left as it is, so the command can run again after a failure, and exits with code `2` when every channel is up to date. A bucket is uploaded again on every run, so a run that includes one never exits with code `2`. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the GitHub Release of each version tag on the current commit. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
 
 > [!IMPORTANT]
 > Build the archives in your own workflow, and attach them to the GitHub Release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input.
 
 > [!TIP]
-> Use `--tag <tag>` to distribute the release of another commit, for example the latest release right after you add a channel, and `--dry-run` to see what each channel would receive.
+> Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.
 
 #### Pre-release versions
 
@@ -286,51 +290,44 @@ A package, including a mirror's parent, can belong to several `fixed` and `linke
 
 ### `[distribute]` section
 
-Lists the channels `sampo distribute` sends each release to. A channel is an array of tables, with one entry per package and destination.
+Lists the channels `sampo distribute` sends each release to. Add one `[[distribute.<channel>]]` entry per package and destination.
 
-For Homebrew and the AUR, Sampo finds the archive of each platform by its file name. The name must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`, and end with `.tar.gz`, `.tgz`, `.tar.xz`, `.tar.bz2`, `.tar.zst`, or `.zip`. When a platform has both a `gnu` and a `musl` build, Sampo takes the `gnu` one, and the other files of the release are ignored. Homebrew and the AUR download the archives without credentials, so the releases of a private repository can only go to a bucket.
+`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
+
+Homebrew and AUR entries also take the following keys:
+
+`binaries`: The executables to install, which must sit at the root of the archive or in its only top-level directory (default: one, named after the package).
+
+`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
+
+> [!IMPORTANT]
+> For Homebrew and the AUR, Sampo finds the archive of each platform by its file name, which must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`. Both download it without credentials, so the releases of a private repository can only go to a bucket.
 
 #### `[[distribute.homebrew]]`
 
-Writes the formula `Formula/<name>.rb` from the macOS and Linux archives of the release (arm64 and x86_64), and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`, as Homebrew drops the `homebrew-` prefix. Pre-releases are skipped, and a tap that holds a newer version is left alone.
+Writes a formula from the macOS and Linux archives of the release, and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`. Pre-releases are skipped.
 
-`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
-
-`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, and git's own credentials when it is not set.
+`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
 
 `name`: The name of the formula (default: the package name).
 
-`description`, `homepage`, `license`: What `brew info` shows (default: the description, homepage, and license of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/), and Homebrew's style checks limit a `description` to 80 characters.
-
-`binaries`: The executables to install from the archives (default: one, named after the package).
-
 #### `[[distribute.aur]]` (beta)
 
-Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives of the release (x86_64 and aarch64), and pushes them to the [AUR](https://aur.archlinux.org/), which creates the package at the first push. The package installs each binary from the root of its archive, or from the one directory the archive holds. Pre-releases are skipped, and a package that holds a newer version is left alone.
-
-Sampo pushes over SSH with the private key in the `AUR_SSH_PRIVATE_KEY` environment variable, whose public key your AUR account lists. Without the variable, `ssh` uses its own keys. With it, `ssh` accepts the key of a host it meets for the first time, so that a CI runner needs no `known_hosts` file, and still refuses a host whose known key changed.
-
-`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
+Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives of the release, and pushes them to the [AUR](https://aur.archlinux.org/), which creates the package at the first push. Sampo pushes over SSH with the private key in the `AUR_SSH_PRIVATE_KEY` environment variable, or with the keys `ssh` already has when that variable is not set. Pre-releases are skipped.
 
 `name`: The name of the AUR package (default: the package name followed by `-bin`).
 
 `repository`: The git URL of the package repository (default: `ssh://aur@aur.archlinux.org/<name>.git`).
 
-`description`, `homepage`, `license`: What the AUR shows (default: the description, homepage, and license of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
-
-`binaries`: The executables to install from the archives (default: one, named after the package).
-
 #### `[[distribute.s3]]` (beta)
 
-Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/<asset name>`, after checking each download against the sha256 GitHub published with the release. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which finds its credentials and region in its usual environment variables and files, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. A store that refuses the checksums recent AWS CLI versions send needs `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`.
-
-`package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
+Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 `bucket`: The name of the bucket.
 
 `prefix`: The path the tags go under (default: the root of the bucket).
 
-`endpoint`: The URL of an S3-compatible store, such as Cloudflare R2 (default: the AWS CLI's, from `AWS_ENDPOINT_URL`).
+`endpoint`: The URL of an S3-compatible store, such as Cloudflare R2 (default: the AWS CLI's own endpoint). For a store that rejects the checksums recent AWS CLI versions add to uploads, set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`.
 
 ## Commands
 
