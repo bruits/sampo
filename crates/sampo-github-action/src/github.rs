@@ -318,6 +318,15 @@ impl GitHubClient {
             let status = response.status();
             let error_text = response.text().unwrap_or_default();
 
+            // Forgejo returns 409 when a release already exists, including for
+            // responses that do not identify the duplicate. Confirm the tag
+            // before treating the conflict as a successful retry.
+            if status == 409
+                && let Some(release) = self.published_release_by_tag(tag)?
+            {
+                return Ok(release);
+            }
+
             if status == 422 && error_text.contains("already_exists") {
                 println!("Release for {} already exists, fetching it.", tag);
                 return self.published_release_by_tag(tag)?.ok_or_else(|| {
@@ -659,6 +668,81 @@ fn parse_json<T: DeserializeOwned>(response: Response, operation: &str, what: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serve_responses(
+        replies: Vec<(&'static str, &'static str)>,
+    ) -> (GitHubClient, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                requests.push(line);
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request_body = vec![0; length];
+                reader.read_exact(&mut request_body).unwrap();
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+        let client = GitHubClient {
+            client: Client::new(),
+            api_url,
+            repo: "owner/repo".into(),
+            token: "token".into(),
+        };
+        (client, server)
+    }
+
+    #[test]
+    fn forgejo_existing_release_is_a_successful_retry() {
+        let (client, server) = serve_responses(vec![
+            ("409 Conflict", r#"{"message":"Release has no Tag"}"#),
+            (
+                "200 OK",
+                r#"{"id":1,"tag_name":"example-v1.2.3","upload_url":"https://example.com/upload{?name}","html_url":"https://example.com/release","draft":false}"#,
+            ),
+        ]);
+        let release = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap();
+        assert!(!release.created);
+        assert_eq!(release.tag_name, "example-v1.2.3");
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET /repos/owner/repo/releases/tags/example-v1.2.3 "));
+    }
+
+    #[test]
+    fn forgejo_conflict_without_release_remains_an_error() {
+        let (client, server) = serve_responses(vec![
+            ("409 Conflict", r#"{"message":"branch is locked"}"#),
+            ("404 Not Found", r#"{"message":"not found"}"#),
+        ]);
+        let error = client
+            .create_release("example-v1.2.3", "notes", false, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("branch is locked"));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 
     #[test]
     fn test_payload_serialization() {
