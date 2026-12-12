@@ -326,7 +326,9 @@ pub(super) fn is_publishable(manifest_path: &Path) -> Result<bool> {
     }
 
     // Before the version check: versionless private packages are skipped, not errors.
-    if private_classifier {
+    // The classifier only keeps a package off PyPI, so a package that names its own publish
+    // index stays publishable.
+    if private_classifier && !has_private_publish_index(manifest_path) {
         return Ok(false);
     }
 
@@ -709,7 +711,8 @@ fn uv_workspace_config(doc: &DocumentMut) -> UvWorkspaceConfig {
 /// entries that declare a `publish-url`.
 #[derive(Debug, PartialEq, Eq)]
 enum PublishIndex {
-    /// No publish target; publish to the default registry (PyPI).
+    /// No index declares a publish target, so `uv publish` uses its own `publish-url`, PyPI by
+    /// default.
     Default,
     Named(String),
     /// Several publish targets; the user must disambiguate.
@@ -843,13 +846,26 @@ fn extra_args_select_index(extra_args: &[String]) -> bool {
     })
 }
 
-/// Whether the manifest routes publishing to a private uv index. An ambiguous
-/// manifest counts as private: it is not destined for public PyPI.
+/// Whether `[tool.uv]` sets a `publish-url`, which `uv publish` reads without `--index`.
+fn has_uv_publish_url(source: &str) -> bool {
+    let Ok(doc) = source.parse::<DocumentMut>() else {
+        return false;
+    };
+    doc.get("tool")
+        .and_then(|tool| tool.get("uv"))
+        .and_then(|uv| uv.get("publish-url"))
+        .and_then(Item::as_str)
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
+/// Whether the manifest routes publishing to a private uv index, through a `publish-url` on a
+/// `[[tool.uv.index]]` entry or in `[tool.uv]`. An ambiguous manifest counts as private: it is
+/// not destined for public PyPI.
 pub(super) fn has_private_publish_index(manifest_path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(manifest_path) else {
         return false;
     };
-    !matches!(parse_publish_index(&text), PublishIndex::Default)
+    !matches!(parse_publish_index(&text), PublishIndex::Default) || has_uv_publish_url(&text)
 }
 
 /// Expand a member pattern (plain path or glob) into concrete paths containing pyproject.toml

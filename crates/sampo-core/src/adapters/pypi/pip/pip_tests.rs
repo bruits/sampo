@@ -738,6 +738,82 @@ classifiers = ["Private :: Do Not Upload"]
 }
 
 #[test]
+fn is_publishable_accepts_private_classifier_with_index_publish_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "example"
+version = "0.1.0"
+classifiers = ["Private :: Do Not Upload"]
+
+[[tool.uv.index]]
+name = "private"
+publish-url = "https://private.example.com/upload/"
+"#,
+    );
+    assert!(is_publishable(&manifest).unwrap());
+}
+
+#[test]
+fn is_publishable_accepts_private_classifier_with_tool_uv_publish_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "example"
+version = "0.1.0"
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.uv]
+publish-url = "https://private.example.com/upload/"
+"#,
+    );
+    assert!(is_publishable(&manifest).unwrap());
+}
+
+#[test]
+fn is_publishable_rejects_private_classifier_without_publish_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "example"
+version = "0.1.0"
+classifiers = ["Private :: Do Not Upload"]
+
+[[tool.uv.index]]
+name = "private"
+url = "https://private.example.com/simple/"
+"#,
+    );
+    assert!(!is_publishable(&manifest).unwrap());
+
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "example"
+version = "0.1.0"
+classifiers = ["Private :: Do Not Upload"]
+
+[tool.uv]
+publish-url = "   "
+"#,
+    );
+    assert!(!is_publishable(&manifest).unwrap());
+}
+
+#[test]
 fn regenerate_lockfile_is_a_no_op_without_lockfiles() {
     let temp = tempfile::tempdir().unwrap();
     regenerate_lockfile(temp.path()).expect("no lockfile means nothing to regenerate");
@@ -2256,6 +2332,24 @@ version = "1.0.0"
 
 [[tool.uv.index]]
 name = "private"
+publish-url = "https://private.example.com/upload/"
+"#,
+    );
+    assert!(has_private_publish_index(&manifest));
+}
+
+#[test]
+fn has_private_publish_index_true_for_tool_uv_publish_url_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "pkg"
+version = "1.0.0"
+
+[tool.uv]
 publish-url = "https://private.example.com/upload/"
 "#,
     );
