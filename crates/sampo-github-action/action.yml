@@ -73,6 +73,10 @@ inputs:
   github-token:
     description: "GitHub token to create/update PRs (defaults to GITHUB_TOKEN env)"
     required: false
+  commit-via-api:
+    description: "If true, commit release and stabilize PRs through the GitHub API, so GitHub signs them as the token's identity"
+    required: false
+    default: "false"
   use-local-build:
     description: "If true, build and use the local version instead of installing from crates.io"
     required: false
@@ -116,6 +120,7 @@ runs:
         INPUT_RELEASE_ASSETS: ${{ inputs['release-assets'] }}
         INPUT_GITHUB_TOKEN: ${{ inputs['github-token'] }}
         INPUT_USE_LOCAL_BUILD: ${{ inputs['use-local-build'] }}
+        INPUT_COMMIT_VIA_API: ${{ inputs['commit-via-api'] }}
       run: |
         set -euo pipefail
 

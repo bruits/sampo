@@ -200,6 +200,9 @@ struct Config {
 
     /// Paths or glob patterns to upload as release assets (comma or newline separated)
     release_assets: Option<String>,
+
+    /// Commit release and stabilize PRs through the GitHub API, which signs them as the token's identity
+    commit_via_api: bool,
 }
 
 impl Config {
@@ -290,6 +293,10 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
 
+        let commit_via_api = std::env::var("INPUT_COMMIT_VIA_API")
+            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
+            .unwrap_or(false);
+
         Self {
             mode,
             dry_run,
@@ -312,6 +319,7 @@ impl Config {
             open_discussion,
             discussion_category,
             release_assets,
+            commit_via_api,
         }
     }
 }
@@ -625,20 +633,12 @@ fn prepare_release_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): bump versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    // Force push to release branch (overwrites any existing branch)
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): bump versions and changelogs",
     )?;
 
     // Create PR
@@ -730,19 +730,12 @@ fn prepare_stabilize_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): stabilize versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): stabilize versions and changelogs",
     )?;
 
     github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
@@ -754,6 +747,69 @@ fn prepare_stabilize_pr(
     );
 
     Ok(true)
+}
+
+/// Commit the workspace changes and move `pr_branch` to that commit, overwriting the branch.
+/// With `commit-via-api`, GitHub recreates the commit through its API, so it is signed as the token's
+/// identity, and the local commit only keeps the workspace in the same state as a pushed one.
+fn commit_and_push(
+    workspace: &Path,
+    config: &Config,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
+    git::git(&["add", "-A"], Some(workspace))?;
+    git::git(&["commit", "-m", message], Some(workspace))?;
+
+    if !config.commit_via_api {
+        return git::git(
+            &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
+            Some(workspace),
+        );
+    }
+
+    let parent = git::rev_parse("HEAD~1", workspace)?;
+    let base_tree = git::rev_parse("HEAD~1^{tree}", workspace)?;
+    let entries = git::head_changes(workspace)?
+        .into_iter()
+        .map(|change| tree_entry(workspace, github_client, change))
+        .collect::<Result<Vec<_>>>()?;
+    let commit = github_client.create_commit(message, &parent, &base_tree, &entries)?;
+    github_client.force_branch(pr_branch, &commit)?;
+    println!(
+        "Committed {} through the GitHub API on {}",
+        commit, pr_branch
+    );
+    Ok(())
+}
+
+/// A submodule entry points at a commit, which the API takes by ID, while a file's content is uploaded.
+const SUBMODULE_MODE: &str = "160000";
+
+fn tree_entry(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    change: git::FileChange,
+) -> Result<github::TreeEntry> {
+    let kind = if change.mode == SUBMODULE_MODE {
+        "commit"
+    } else {
+        "blob"
+    };
+    let sha = match change.object {
+        Some(object) if kind == "blob" => {
+            let content = git::output(&["cat-file", "blob", &object], workspace)?;
+            Some(github_client.create_blob(&content)?)
+        }
+        object => object,
+    };
+    Ok(github::TreeEntry {
+        path: change.path,
+        mode: change.mode,
+        kind,
+        sha,
+    })
 }
 
 fn sanitized_branch_name(branch: &str) -> String {
@@ -1546,6 +1602,7 @@ mod tests {
             open_discussion: PackageFilter::None,
             discussion_category: None,
             release_assets: None,
+            commit_via_api: false,
         };
         let result = determine_workspace(&config).unwrap();
         assert_eq!(result, PathBuf::from("/test/path"));

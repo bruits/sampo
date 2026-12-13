@@ -162,6 +162,7 @@ The action supports the following inputs:
 - `discussion-category`: preferred Discussions category slug when creating releases.
 - `release-assets`: comma or newline separated list of paths or glob patterns for pre-built artifacts to upload when creating GitHub releases. Use `=>` to rename matches (e.g. `dist/*.zip => my-tool.zip`). Placeholders `{{tag}}`, `{{crate}}`, and `{{version}}` are available.
 - `github-token`: GitHub token to create/update PRs (defaults to `GITHUB_TOKEN` env).
+- `commit-via-api`: if `true`, commit the release and stabilize PRs through the GitHub API instead of pushing a local commit, so GitHub signs them as the token's identity, such as a GitHub App, and the PR branch moves in one update (default: `false`).
 - `use-local-build`: if `true`, compile the local `sampo-github-action` binary instead of installing it with `cargo-binstall`.
 
 ## Development
