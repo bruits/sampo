@@ -214,9 +214,7 @@ impl Config {
             .map(|v| Mode::parse(&v))
             .unwrap_or(Mode::Auto);
 
-        let dry_run = std::env::var("INPUT_DRY_RUN")
-            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
-            .unwrap_or(false);
+        let dry_run = env_flag("INPUT_DRY_RUN");
 
         let working_directory = std::env::var("INPUT_WORKING_DIRECTORY")
             .ok()
@@ -293,9 +291,7 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
 
-        let commit_via_api = std::env::var("INPUT_COMMIT_VIA_API")
-            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
-            .unwrap_or(false);
+        let commit_via_api = env_flag("INPUT_COMMIT_VIA_API");
 
         Self {
             mode,
@@ -762,13 +758,24 @@ fn commit_and_push(
     git::git(&["add", "-A"], Some(workspace))?;
     git::git(&["commit", "-m", message], Some(workspace))?;
 
-    if !config.commit_via_api {
-        return git::git(
+    if config.commit_via_api {
+        recreate_head_via_api(workspace, github_client, pr_branch, message)
+    } else {
+        git::git(
             &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
             Some(workspace),
-        );
+        )
     }
+}
 
+/// Recreate the local `HEAD` commit through the GitHub API on top of the same parent, and move
+/// `pr_branch` to it
+fn recreate_head_via_api(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
     let parent = git::rev_parse("HEAD~1", workspace)?;
     let base_tree = git::rev_parse("HEAD~1^{tree}", workspace)?;
     let entries = git::head_changes(workspace)?
@@ -784,21 +791,14 @@ fn commit_and_push(
     Ok(())
 }
 
-/// A submodule entry points at a commit, which the API takes by ID, while a file's content is uploaded.
-const SUBMODULE_MODE: &str = "160000";
-
 fn tree_entry(
     workspace: &Path,
     github_client: &github::GitHubClient,
     change: git::FileChange,
 ) -> Result<github::TreeEntry> {
-    let kind = if change.mode == SUBMODULE_MODE {
-        "commit"
-    } else {
-        "blob"
-    };
+    let submodule = change.is_submodule();
     let sha = match change.object {
-        Some(object) if kind == "blob" => {
+        Some(object) if !submodule => {
             let content = git::output(&["cat-file", "blob", &object], workspace)?;
             Some(github_client.create_blob(&content)?)
         }
@@ -807,9 +807,16 @@ fn tree_entry(
     Ok(github::TreeEntry {
         path: change.path,
         mode: change.mode,
-        kind,
+        kind: if submodule { "commit" } else { "blob" },
         sha,
     })
+}
+
+/// A boolean action input, which GitHub passes as `true` or `1`
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false)
 }
 
 fn sanitized_branch_name(branch: &str) -> String {

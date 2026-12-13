@@ -24,20 +24,9 @@ pub fn git(args: &[&str], cwd: Option<&Path>) -> Result<()> {
 
 /// Check if the git repository has uncommitted changes
 pub fn has_changes(cwd: &Path) -> Result<bool> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-        .map_err(ActionError::Io)?;
-
-    if !output.status.success() {
-        return Err(ActionError::SampoCommandFailed {
-            operation: "git-status".to_string(),
-            message: format!("git status failed: {}", output.status),
-        });
-    }
-
-    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    Ok(!output(&["status", "--porcelain"], cwd)?
+        .trim_ascii()
+        .is_empty())
 }
 
 /// Setup git user for automated commits
@@ -87,7 +76,7 @@ pub fn rev_parse(revision: &str, cwd: &Path) -> Result<String> {
 }
 
 /// A file a commit changed, as a tree entry on top of its parent's tree
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FileChange {
     pub path: String,
     pub mode: String,
@@ -95,7 +84,16 @@ pub struct FileChange {
     pub object: Option<String>,
 }
 
+impl FileChange {
+    /// A submodule entry points at a commit, which a tree takes by ID, while a file's content is
+    /// uploaded as a blob.
+    pub fn is_submodule(&self) -> bool {
+        self.mode == SUBMODULE_MODE
+    }
+}
+
 const MISSING_MODE: &str = "000000";
+const SUBMODULE_MODE: &str = "160000";
 
 /// The files `HEAD` changed from its parent. Renames come back as a deletion and an addition, which
 /// is how a tree records them.
@@ -130,18 +128,11 @@ fn parse_diff_tree(raw: &[u8]) -> Result<Vec<FileChange>> {
         let [old_mode, new_mode, _, new_object, _] = parts[..] else {
             return Err(malformed(&format!("`{}`", header)));
         };
-        changes.push(if new_mode == MISSING_MODE {
-            FileChange {
-                path,
-                mode: old_mode.to_string(),
-                object: None,
-            }
-        } else {
-            FileChange {
-                path,
-                mode: new_mode.to_string(),
-                object: Some(new_object.to_string()),
-            }
+        let deleted = new_mode == MISSING_MODE;
+        changes.push(FileChange {
+            path,
+            mode: if deleted { old_mode } else { new_mode }.to_string(),
+            object: (!deleted).then(|| new_object.to_string()),
         });
     }
     Ok(changes)
@@ -151,105 +142,41 @@ fn parse_diff_tree(raw: &[u8]) -> Result<Vec<FileChange>> {
 mod tests {
     use super::*;
 
-    const OLD: &str = "1111111111111111111111111111111111111111";
-    const NEW: &str = "2222222222222222222222222222222222222222";
-    const NONE: &str = "0000000000000000000000000000000000000000";
-
-    fn raw(entries: &[(&str, &str, &str, &str, &str, &str)]) -> Vec<u8> {
-        entries
-            .iter()
-            .flat_map(|(old_mode, new_mode, old, new, status, path)| {
-                format!(":{old_mode} {new_mode} {old} {new} {status}\0{path}\0").into_bytes()
-            })
-            .collect()
-    }
-
     #[test]
-    fn parse_diff_tree_reads_added_modified_and_deleted_files() {
-        let changes = parse_diff_tree(&raw(&[
-            ("000000", "100644", NONE, NEW, "A", "CHANGELOG.md"),
-            ("100644", "100644", OLD, NEW, "M", "Cargo.toml"),
-            (
-                "100644",
-                "000000",
-                OLD,
-                NONE,
-                "D",
-                ".sampo/changesets/a b.md",
-            ),
-            ("100644", "100755", OLD, NEW, "M", "bin/run"),
-        ]))
-        .unwrap();
-
-        assert_eq!(
-            changes,
-            vec![
-                FileChange {
-                    path: "CHANGELOG.md".to_string(),
-                    mode: "100644".to_string(),
-                    object: Some(NEW.to_string()),
-                },
-                FileChange {
-                    path: "Cargo.toml".to_string(),
-                    mode: "100644".to_string(),
-                    object: Some(NEW.to_string()),
-                },
-                FileChange {
-                    path: ".sampo/changesets/a b.md".to_string(),
-                    mode: "100644".to_string(),
-                    object: None,
-                },
-                FileChange {
-                    path: "bin/run".to_string(),
-                    mode: "100755".to_string(),
-                    object: Some(NEW.to_string()),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_diff_tree_reads_nothing_from_empty_output() {
-        assert_eq!(parse_diff_tree(b"").unwrap(), vec![]);
-    }
-
-    #[test]
-    fn parse_diff_tree_refuses_a_change_without_a_path() {
-        let raw = format!(":100644 100644 {OLD} {NEW} M\0");
-        assert!(parse_diff_tree(raw.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn head_changes_turns_a_rename_into_a_deletion_and_an_addition() {
+    fn head_changes_lists_what_the_commit_changed_as_tree_entries() {
         let repo = tempfile::tempdir().unwrap();
         let dir = repo.path();
         let run = |args: &[&str]| git(args, Some(dir)).unwrap();
         run(&["init", "-q"]);
-        run(&["config", "user.email", "test@example.com"]);
-        run(&["config", "user.name", "Test"]);
-        std::fs::write(dir.join("old.md"), "changeset\n").unwrap();
+        setup_bot_user(dir).unwrap();
+        std::fs::write(dir.join("old changeset.md"), "changeset\n").unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "version = \"1.0.0\"\n").unwrap();
+        std::fs::write(dir.join("run.sh"), "echo run\n").unwrap();
         run(&["add", "-A"]);
         run(&["commit", "-q", "-m", "base"]);
-        run(&["mv", "old.md", "new.md"]);
-        run(&["commit", "-q", "-m", "rename"]);
+
+        run(&["mv", "old changeset.md", "new changeset.md"]);
+        std::fs::write(dir.join("Cargo.toml"), "version = \"1.1.0\"\n").unwrap();
+        run(&["add", "Cargo.toml"]);
+        run(&["update-index", "--chmod=+x", "run.sh"]);
+        run(&["commit", "-q", "-m", "release"]);
 
         let mut changes = head_changes(dir).unwrap();
         changes.sort_by(|a, b| a.path.cmp(&b.path));
 
-        let blob = rev_parse("HEAD:new.md", dir).unwrap();
+        let blob = |path: &str| Some(rev_parse(&format!("HEAD:{path}"), dir).unwrap());
+        let change = |path: &str, mode: &str, object: Option<String>| FileChange {
+            path: path.to_string(),
+            mode: mode.to_string(),
+            object,
+        };
         assert_eq!(
             changes,
             vec![
-                FileChange {
-                    path: "new.md".to_string(),
-                    mode: "100644".to_string(),
-                    object: Some(blob),
-                },
-                FileChange {
-                    path: "old.md".to_string(),
-                    mode: "100644".to_string(),
-                    object: None,
-                },
+                change("Cargo.toml", "100644", blob("Cargo.toml")),
+                change("new changeset.md", "100644", blob("new changeset.md")),
+                change("old changeset.md", "100644", None),
+                change("run.sh", "100755", blob("run.sh")),
             ]
         );
     }

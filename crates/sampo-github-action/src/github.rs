@@ -331,7 +331,7 @@ impl GitHubClient {
             content: BASE64_STANDARD.encode(content),
             encoding: "base64",
         };
-        self.create_git_object("blobs", &payload, "github-create-blob")
+        self.create_git_object("blob", &payload)
     }
 
     /// Commit `entries` on top of `parent`, whose tree is `base_tree`, and return the commit ID.
@@ -344,21 +344,19 @@ impl GitHubClient {
         entries: &[TreeEntry],
     ) -> Result<String> {
         let tree = self.create_git_object(
-            "trees",
+            "tree",
             &CreateTreePayload {
                 base_tree,
                 tree: entries,
             },
-            "github-create-tree",
         )?;
         self.create_git_object(
-            "commits",
+            "commit",
             &CreateCommitPayload {
                 message,
                 tree: &tree,
                 parents: [parent],
             },
-            "github-create-commit",
         )
     }
 
@@ -404,13 +402,10 @@ impl GitHubClient {
         Ok(())
     }
 
-    fn create_git_object(
-        &self,
-        kind: &str,
-        payload: &impl Serialize,
-        operation: &str,
-    ) -> Result<String> {
-        let url = format!("{}/repos/{}/git/{}", self.api_url, self.repo, kind);
+    /// Create a git `blob`, `tree` or `commit` and return its ID
+    fn create_git_object(&self, kind: &str, payload: &impl Serialize) -> Result<String> {
+        let url = format!("{}/repos/{}/git/{}s", self.api_url, self.repo, kind);
+        let operation = &format!("github-create-{}", kind);
         let response = send(
             self.request(Method::POST, &url).json(payload),
             operation,
