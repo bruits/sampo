@@ -797,18 +797,23 @@ fn tree_entry(
     change: git::FileChange,
 ) -> Result<github::TreeEntry> {
     let submodule = change.is_submodule();
-    let sha = match change.object {
+    let source = match change.object {
         Some(object) if !submodule => {
             let content = git::output(&["cat-file", "blob", &object], workspace)?;
-            Some(github_client.create_blob(&content)?)
+            match String::from_utf8(content) {
+                Ok(content) => github::TreeSource::Content { content },
+                Err(binary) => github::TreeSource::Sha {
+                    sha: Some(github_client.create_blob(binary.as_bytes())?),
+                },
+            }
         }
-        object => object,
+        object => github::TreeSource::Sha { sha: object },
     };
     Ok(github::TreeEntry {
         path: change.path,
         mode: change.mode,
         kind: if submodule { "commit" } else { "blob" },
-        sha,
+        source,
     })
 }
 

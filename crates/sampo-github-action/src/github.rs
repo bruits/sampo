@@ -34,14 +34,27 @@ struct CreateReleasePayload {
     prerelease: bool,
 }
 
-/// A path in a tree the action builds, holding `sha`, or deleted when `sha` is `None`
+/// A path in a tree the action builds
 #[derive(Debug, Serialize)]
 pub struct TreeEntry {
     pub path: String,
     pub mode: String,
     #[serde(rename = "type")]
     pub kind: &'static str,
-    pub sha: Option<String>,
+    #[serde(flatten)]
+    pub source: TreeSource,
+}
+
+/// What a tree entry holds
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum TreeSource {
+    /// An existing object, or a deleted path when `sha` is `None`
+    Sha { sha: Option<String> },
+    /// UTF-8 text that GitHub stores as a blob while it creates the tree. Sending text this way
+    /// keeps a release to a fixed number of API calls, below GitHub's limit on content-creating
+    /// requests, however many files it changes.
+    Content { content: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -325,7 +338,8 @@ impl GitHubClient {
         Ok(())
     }
 
-    /// Upload a file's content and return its blob ID
+    /// Upload a file's content and return its blob ID. Text goes inline in the tree instead, as
+    /// [`TreeSource::Content`].
     pub fn create_blob(&self, content: &[u8]) -> Result<String> {
         let payload = CreateBlobPayload {
             content: BASE64_STANDARD.encode(content),
@@ -860,20 +874,27 @@ mod tests {
     }
 
     #[test]
-    fn tree_entries_send_a_deleted_path_with_a_null_sha() {
+    fn tree_entries_send_text_inline_and_a_deleted_path_with_a_null_sha() {
+        let entry = |path: &str, source| TreeEntry {
+            path: path.to_string(),
+            mode: "100644".to_string(),
+            kind: "blob",
+            source,
+        };
         let entries = [
-            TreeEntry {
-                path: "CHANGELOG.md".to_string(),
-                mode: "100644".to_string(),
-                kind: "blob",
-                sha: Some("abc".to_string()),
-            },
-            TreeEntry {
-                path: ".sampo/changesets/done.md".to_string(),
-                mode: "100644".to_string(),
-                kind: "blob",
-                sha: None,
-            },
+            entry(
+                "CHANGELOG.md",
+                TreeSource::Content {
+                    content: "# Changelog\n".to_string(),
+                },
+            ),
+            entry(
+                "logo.png",
+                TreeSource::Sha {
+                    sha: Some("abc".to_string()),
+                },
+            ),
+            entry(".sampo/changesets/done.md", TreeSource::Sha { sha: None }),
         ];
         let payload = CreateTreePayload {
             base_tree: "base",
@@ -885,7 +906,8 @@ mod tests {
             serde_json::json!({
                 "base_tree": "base",
                 "tree": [
-                    {"path": "CHANGELOG.md", "mode": "100644", "type": "blob", "sha": "abc"},
+                    {"path": "CHANGELOG.md", "mode": "100644", "type": "blob", "content": "# Changelog\n"},
+                    {"path": "logo.png", "mode": "100644", "type": "blob", "sha": "abc"},
                     {"path": ".sampo/changesets/done.md", "mode": "100644", "type": "blob", "sha": null},
                 ],
             })
