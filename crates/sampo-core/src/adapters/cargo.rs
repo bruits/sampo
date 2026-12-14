@@ -465,7 +465,11 @@ fn version_exists_via_cargo_info(
     let spec = format!("{}@{}", crate_name, version);
     let mut cmd = Command::new("cargo");
     cmd.args(cargo_info_args(&spec, registry));
-    if let Some(dir) = manifest_path.parent() {
+    // A manifest path relative to the working directory, such as `Cargo.toml`, has an empty parent.
+    if let Some(dir) = manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
         cmd.current_dir(dir);
     }
 
