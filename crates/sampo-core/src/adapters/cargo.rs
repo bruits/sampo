@@ -1153,8 +1153,9 @@ fn parse_cargo_workspace_members(
     }
 
     // Cargo includes the root package even when workspace.members omits ".".
-    if root_toml.get("package").is_some() && !paths.contains(&normalize_path(root)) {
-        paths.push(root.to_path_buf());
+    let root = normalize_path(root);
+    if root_toml.get("package").is_some() && !paths.contains(&root) {
+        paths.push(root);
     }
     Ok(paths)
 }
