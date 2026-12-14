@@ -1,4 +1,6 @@
 use crate::error::{ActionError, Result};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{IntoUrl, Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -30,6 +32,66 @@ struct CreateReleasePayload {
     body: String,
     draft: bool,
     prerelease: bool,
+}
+
+/// A path in a tree the action builds
+#[derive(Debug, Serialize)]
+pub struct TreeEntry {
+    pub path: String,
+    pub mode: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    #[serde(flatten)]
+    pub source: TreeSource,
+}
+
+/// What a tree entry holds
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum TreeSource {
+    /// An existing object, or a deleted path when `sha` is `None`
+    Sha { sha: Option<String> },
+    /// UTF-8 text that GitHub stores as a blob while it creates the tree. Sending text this way
+    /// keeps a release to a fixed number of API calls, below GitHub's limit on content-creating
+    /// requests, however many files it changes.
+    Content { content: String },
+}
+
+#[derive(Debug, Serialize)]
+struct CreateBlobPayload {
+    content: String,
+    encoding: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateTreePayload<'a> {
+    base_tree: &'a str,
+    tree: &'a [TreeEntry],
+}
+
+#[derive(Debug, Serialize)]
+struct CreateCommitPayload<'a> {
+    message: &'a str,
+    tree: &'a str,
+    parents: [&'a str; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct UpdateRefPayload<'a> {
+    sha: &'a str,
+    force: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateRefPayload<'a> {
+    #[serde(rename = "ref")]
+    reference: String,
+    sha: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitObject {
+    sha: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -329,6 +391,103 @@ impl GitHubClient {
 
         println!("PR updated successfully: {}", pr.html_url);
         Ok(())
+    }
+
+    /// Upload a file's content and return its blob ID. Text goes inline in the tree instead, as
+    /// [`TreeSource::Content`].
+    pub fn create_blob(&self, content: &[u8]) -> Result<String> {
+        let payload = CreateBlobPayload {
+            content: BASE64_STANDARD.encode(content),
+            encoding: "base64",
+        };
+        self.create_git_object("blob", &payload)
+    }
+
+    /// Commit `entries` on top of `parent`, whose tree is `base_tree`, and return the commit ID.
+    /// GitHub signs a commit it creates this way as the token's identity, such as a GitHub App.
+    pub fn create_commit(
+        &self,
+        message: &str,
+        parent: &str,
+        base_tree: &str,
+        entries: &[TreeEntry],
+    ) -> Result<String> {
+        let tree = self.create_git_object(
+            "tree",
+            &CreateTreePayload {
+                base_tree,
+                tree: entries,
+            },
+        )?;
+        self.create_git_object(
+            "commit",
+            &CreateCommitPayload {
+                message,
+                tree: &tree,
+                parents: [parent],
+            },
+        )
+    }
+
+    /// Point `branch` at `sha` in one update, creating the branch when it does not exist
+    pub fn force_branch(&self, branch: &str, sha: &str) -> Result<()> {
+        let ref_url = format!(
+            "{}/repos/{}/git/refs/heads/{}",
+            self.api_url, self.repo, branch
+        );
+        let response = send(
+            self.request(Method::PATCH, &ref_url)
+                .json(&UpdateRefPayload { sha, force: true }),
+            "github-update-ref",
+            &format!("HTTP request to {} failed", ref_url),
+        )?;
+        // GitHub answers 422 when the branch does not exist yet.
+        if response.status() != StatusCode::UNPROCESSABLE_ENTITY {
+            check_status(response, "github-update-ref", |status, error_text| {
+                format!(
+                    "Failed to update branch {} ({}): {}",
+                    branch, status, error_text
+                )
+            })?;
+            return Ok(());
+        }
+
+        let refs_url = format!("{}/repos/{}/git/refs", self.api_url, self.repo);
+        let response = send(
+            self.request(Method::POST, &refs_url)
+                .json(&CreateRefPayload {
+                    reference: format!("refs/heads/{}", branch),
+                    sha,
+                }),
+            "github-create-ref",
+            &format!("HTTP request to {} failed", refs_url),
+        )?;
+        check_status(response, "github-create-ref", |status, error_text| {
+            format!(
+                "Failed to create branch {} ({}): {}",
+                branch, status, error_text
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Create a git `blob`, `tree` or `commit` and return its ID
+    fn create_git_object(&self, kind: &str, payload: &impl Serialize) -> Result<String> {
+        let url = format!("{}/repos/{}/git/{}s", self.api_url, self.repo, kind);
+        let operation = &format!("github-create-{}", kind);
+        let response = send(
+            self.request(Method::POST, &url).json(payload),
+            operation,
+            &format!("HTTP request to {} failed", url),
+        )?;
+        let response = check_status(response, operation, |status, error_text| {
+            format!(
+                "Failed to create a git {} ({}): {}",
+                kind, status, error_text
+            )
+        })?;
+        let object: GitObject = parse_json(response, operation, "git object response")?;
+        Ok(object.sha)
     }
 
     /// Create a GitHub Release for a tag, or return the published one it already has.
@@ -913,5 +1072,46 @@ mod tests {
         assert!(json.contains("query"));
         assert!(json.contains("variables"));
         assert!(json.contains("query { test }"));
+    }
+
+    #[test]
+    fn tree_entries_send_text_inline_and_a_deleted_path_with_a_null_sha() {
+        let entry = |path: &str, source| TreeEntry {
+            path: path.to_string(),
+            mode: "100644".to_string(),
+            kind: "blob",
+            source,
+        };
+        let entries = [
+            entry(
+                "CHANGELOG.md",
+                TreeSource::Content {
+                    content: "# Changelog\n".to_string(),
+                },
+            ),
+            entry(
+                "logo.png",
+                TreeSource::Sha {
+                    sha: Some("abc".to_string()),
+                },
+            ),
+            entry(".sampo/changesets/done.md", TreeSource::Sha { sha: None }),
+        ];
+        let payload = CreateTreePayload {
+            base_tree: "base",
+            tree: &entries,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({
+                "base_tree": "base",
+                "tree": [
+                    {"path": "CHANGELOG.md", "mode": "100644", "type": "blob", "content": "# Changelog\n"},
+                    {"path": "logo.png", "mode": "100644", "type": "blob", "sha": "abc"},
+                    {"path": ".sampo/changesets/done.md", "mode": "100644", "type": "blob", "sha": null},
+                ],
+            })
+        );
     }
 }

@@ -200,6 +200,9 @@ struct Config {
 
     /// Paths or glob patterns to upload as release assets (comma or newline separated)
     release_assets: Option<String>,
+
+    /// Commit release and stabilize PRs through the GitHub API, which signs them as the token's identity
+    commit_via_api: bool,
 }
 
 impl Config {
@@ -211,9 +214,7 @@ impl Config {
             .map(|v| Mode::parse(&v))
             .unwrap_or(Mode::Auto);
 
-        let dry_run = std::env::var("INPUT_DRY_RUN")
-            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
-            .unwrap_or(false);
+        let dry_run = env_flag("INPUT_DRY_RUN");
 
         let working_directory = std::env::var("INPUT_WORKING_DIRECTORY")
             .ok()
@@ -290,6 +291,8 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
 
+        let commit_via_api = env_flag("INPUT_COMMIT_VIA_API");
+
         Self {
             mode,
             dry_run,
@@ -312,6 +315,7 @@ impl Config {
             open_discussion,
             discussion_category,
             release_assets,
+            commit_via_api,
         }
     }
 }
@@ -625,20 +629,12 @@ fn prepare_release_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): bump versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    // Force push to release branch (overwrites any existing branch)
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): bump versions and changelogs",
     )?;
 
     // Create PR
@@ -730,19 +726,12 @@ fn prepare_stabilize_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): stabilize versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): stabilize versions and changelogs",
     )?;
 
     github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
@@ -754,6 +743,85 @@ fn prepare_stabilize_pr(
     );
 
     Ok(true)
+}
+
+/// Commit the workspace changes and move `pr_branch` to that commit, overwriting the branch.
+/// With `commit-via-api`, GitHub recreates the commit through its API, so it is signed as the token's
+/// identity, and the local commit only keeps the workspace in the same state as a pushed one.
+fn commit_and_push(
+    workspace: &Path,
+    config: &Config,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
+    git::git(&["add", "-A"], Some(workspace))?;
+    git::git(&["commit", "-m", message], Some(workspace))?;
+
+    if config.commit_via_api {
+        recreate_head_via_api(workspace, github_client, pr_branch, message)
+    } else {
+        git::git(
+            &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
+            Some(workspace),
+        )
+    }
+}
+
+/// Recreate the local `HEAD` commit through the GitHub API on top of the same parent, and move
+/// `pr_branch` to it
+fn recreate_head_via_api(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
+    let parent = git::rev_parse("HEAD~1", workspace)?;
+    let base_tree = git::rev_parse("HEAD~1^{tree}", workspace)?;
+    let entries = git::head_changes(workspace)?
+        .into_iter()
+        .map(|change| tree_entry(workspace, github_client, change))
+        .collect::<Result<Vec<_>>>()?;
+    let commit = github_client.create_commit(message, &parent, &base_tree, &entries)?;
+    github_client.force_branch(pr_branch, &commit)?;
+    println!(
+        "Committed {} through the GitHub API on {}",
+        commit, pr_branch
+    );
+    Ok(())
+}
+
+fn tree_entry(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    change: git::FileChange,
+) -> Result<github::TreeEntry> {
+    let submodule = change.is_submodule();
+    let source = match change.object {
+        Some(object) if !submodule => {
+            let content = git::output(&["cat-file", "blob", &object], workspace)?;
+            match String::from_utf8(content) {
+                Ok(content) => github::TreeSource::Content { content },
+                Err(binary) => github::TreeSource::Sha {
+                    sha: Some(github_client.create_blob(binary.as_bytes())?),
+                },
+            }
+        }
+        object => github::TreeSource::Sha { sha: object },
+    };
+    Ok(github::TreeEntry {
+        path: change.path,
+        mode: change.mode,
+        kind: if submodule { "commit" } else { "blob" },
+        source,
+    })
+}
+
+/// A boolean action input, which GitHub passes as `true` or `1`
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
+        .unwrap_or(false)
 }
 
 fn sanitized_branch_name(branch: &str) -> String {
@@ -1546,6 +1614,7 @@ mod tests {
             open_discussion: PackageFilter::None,
             discussion_category: None,
             release_assets: None,
+            commit_via_api: false,
         };
         let result = determine_workspace(&config).unwrap();
         assert_eq!(result, PathBuf::from("/test/path"));
