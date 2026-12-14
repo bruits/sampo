@@ -2328,7 +2328,7 @@ edition = "2021"
         )
         .unwrap();
 
-        // A versionless container that names the shared publish index stays skipped too.
+        // A versionless package that names a publish index stays skipped too.
         let indexed = root.join("tools/internal-index");
         fs::create_dir_all(&indexed).unwrap();
         fs::write(

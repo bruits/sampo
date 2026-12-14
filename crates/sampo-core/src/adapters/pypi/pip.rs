@@ -305,12 +305,13 @@ pub(super) fn manifest_path(package_dir: &Path) -> PathBuf {
 pub(super) fn is_publishable(manifest_path: &Path) -> Result<bool> {
     let text = fs::read_to_string(manifest_path)
         .map_err(|e| SampoError::Io(crate::errors::io_error_with_path(e, manifest_path)))?;
+    let doc = text.parse::<DocumentMut>().ok();
     let ProjectMetadata {
         name,
         version,
         private_classifier,
         ..
-    } = parse_project_metadata(&text);
+    } = doc.as_ref().map(project_metadata).unwrap_or_default();
 
     let Some(name) = name else {
         return Err(SampoError::Publish(format!(
@@ -329,7 +330,7 @@ pub(super) fn is_publishable(manifest_path: &Path) -> Result<bool> {
     // when they name a publish index. The classifier only keeps a package off PyPI, so a
     // versioned package that names its own publish index stays publishable.
     let has_version = version.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if private_classifier && !(has_version && names_publish_index(&text)) {
+    if private_classifier && !(has_version && doc.as_ref().is_some_and(names_publish_index)) {
         return Ok(false);
     }
 
@@ -860,16 +861,17 @@ fn has_uv_publish_url(doc: &DocumentMut) -> bool {
 
 /// Whether the manifest names a publish target, through a `publish-url` on a
 /// `[[tool.uv.index]]` entry or in `[tool.uv]`. An ambiguous manifest counts as naming one.
-fn names_publish_index(source: &str) -> bool {
-    source.parse::<DocumentMut>().is_ok_and(|doc| {
-        !matches!(publish_index(&doc), PublishIndex::Default) || has_uv_publish_url(&doc)
-    })
+fn names_publish_index(doc: &DocumentMut) -> bool {
+    !matches!(publish_index(doc), PublishIndex::Default) || has_uv_publish_url(doc)
 }
 
 /// Whether the manifest routes publishing to a private uv index. An ambiguous
 /// manifest counts as private: it is not destined for public PyPI.
 pub(super) fn has_private_publish_index(manifest_path: &Path) -> bool {
-    fs::read_to_string(manifest_path).is_ok_and(|text| names_publish_index(&text))
+    fs::read_to_string(manifest_path).is_ok_and(|text| {
+        text.parse::<DocumentMut>()
+            .is_ok_and(|doc| names_publish_index(&doc))
+    })
 }
 
 /// Expand a member pattern (plain path or glob) into concrete paths containing pyproject.toml

@@ -746,13 +746,15 @@ fn is_publishable_skips_versionless_private_package_naming_a_publish_url() {
         "[tool.uv]\npublish-url = \"https://private.example.com/upload/\"",
         "[[tool.uv.index]]\nname = \"private\"\npublish-url = \"https://private.example.com/upload/\"",
     ] {
-        write_file(
-            &manifest,
-            &format!(
-                "[project]\nname = \"example\"\nclassifiers = [\"Private :: Do Not Upload\"]\n\n{publish_url}\n"
-            ),
-        );
-        assert!(!is_publishable(&manifest).unwrap());
+        for version in ["", "version = \"  \"\n"] {
+            write_file(
+                &manifest,
+                &format!(
+                    "[project]\nname = \"example\"\n{version}classifiers = [\"Private :: Do Not Upload\"]\n\n{publish_url}\n"
+                ),
+            );
+            assert!(!is_publishable(&manifest).unwrap());
+        }
     }
 }
 
