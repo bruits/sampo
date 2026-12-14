@@ -738,6 +738,25 @@ classifiers = ["Private :: Do Not Upload"]
 }
 
 #[test]
+fn is_publishable_skips_versionless_private_package_naming_a_publish_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+
+    for publish_url in [
+        "[tool.uv]\npublish-url = \"https://private.example.com/upload/\"",
+        "[[tool.uv.index]]\nname = \"private\"\npublish-url = \"https://private.example.com/upload/\"",
+    ] {
+        write_file(
+            &manifest,
+            &format!(
+                "[project]\nname = \"example\"\nclassifiers = [\"Private :: Do Not Upload\"]\n\n{publish_url}\n"
+            ),
+        );
+        assert!(!is_publishable(&manifest).unwrap());
+    }
+}
+
+#[test]
 fn is_publishable_accepts_private_classifier_with_index_publish_url() {
     let temp = tempfile::tempdir().unwrap();
     let manifest = temp.path().join("pyproject.toml");
@@ -2354,6 +2373,24 @@ publish-url = "https://private.example.com/upload/"
 "#,
     );
     assert!(has_private_publish_index(&manifest));
+}
+
+#[test]
+fn has_private_publish_index_false_for_blank_tool_uv_publish_url() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("pyproject.toml");
+    write_file(
+        &manifest,
+        r#"
+[project]
+name = "pkg"
+version = "1.0.0"
+
+[tool.uv]
+publish-url = "  "
+"#,
+    );
+    assert!(!has_private_publish_index(&manifest));
 }
 
 #[test]

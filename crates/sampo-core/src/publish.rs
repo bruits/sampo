@@ -2328,6 +2328,15 @@ edition = "2021"
         )
         .unwrap();
 
+        // A versionless container that names the shared publish index stays skipped too.
+        let indexed = root.join("tools/internal-index");
+        fs::create_dir_all(&indexed).unwrap();
+        fs::write(
+            indexed.join("pyproject.toml"),
+            "[project]\nname = \"internal-index\"\nclassifiers = [\"Private :: Do Not Upload\"]\n\n[tool.uv]\npublish-url = \"https://private.example.com/upload/\"\n",
+        )
+        .unwrap();
+
         init_git_repo_for_test(root);
         let _fake_cargo = FakeCargo::install(false, false, "1.91.0");
 
