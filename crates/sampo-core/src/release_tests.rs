@@ -2422,6 +2422,38 @@ tempfile = "3.0"
     }
 
     #[test]
+    fn workspace_inherited_version_protects_the_implicit_root_package() {
+        let mut ws = TestWorkspace::new();
+        ws.add_crate("child", "1.0.0")
+            .add_changeset(&["child"], Bump::Minor, "Changed child");
+        fs::create_dir(ws.root.join("src")).unwrap();
+        fs::write(ws.root.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            ws.root.join("Cargo.toml"),
+            "[package]\nname = \"root-crate\"\nversion.workspace = true\n\
+             [dependencies]\nchild = { path = \"crates/child\", version = \"1.0.0\" }\n\
+             [workspace]\nmembers = [\"crates/child\"]\n[workspace.package]\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.crates["child"].join("Cargo.toml"),
+            "[package]\nname = \"child\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+
+        // The cascade gives the root a patch, conflicting with the child's minor bump.
+        let before = ws.file_contents();
+        for dry_run in [true, false] {
+            let error = ws.run_release(dry_run).unwrap_err().to_string();
+            assert!(
+                error.contains("'root-crate' 1.0.1") && error.contains("'child' 1.1.0"),
+                "{error}"
+            );
+            assert_eq!(ws.file_contents(), before);
+        }
+    }
+
+    #[test]
     fn releasing_one_workspace_inheriting_crate_moves_the_others_with_it() {
         let ws = inheriting_workspace(false);
         ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
