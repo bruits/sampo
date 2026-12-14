@@ -305,12 +305,13 @@ pub(super) fn manifest_path(package_dir: &Path) -> PathBuf {
 pub(super) fn is_publishable(manifest_path: &Path) -> Result<bool> {
     let text = fs::read_to_string(manifest_path)
         .map_err(|e| SampoError::Io(crate::errors::io_error_with_path(e, manifest_path)))?;
+    let doc = text.parse::<DocumentMut>().ok();
     let ProjectMetadata {
         name,
         version,
         private_classifier,
         ..
-    } = parse_project_metadata(&text);
+    } = doc.as_ref().map(project_metadata).unwrap_or_default();
 
     let Some(name) = name else {
         return Err(SampoError::Publish(format!(
@@ -325,8 +326,11 @@ pub(super) fn is_publishable(manifest_path: &Path) -> Result<bool> {
         )));
     }
 
-    // Before the version check: versionless private packages are skipped, not errors.
-    if private_classifier {
+    // Before the version check: versionless private packages are skipped, not errors, even
+    // when they name a publish index. The classifier only keeps a package off PyPI, so a
+    // versioned package that names its own publish index stays publishable.
+    let has_version = version.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if private_classifier && !(has_version && doc.as_ref().is_some_and(names_publish_index)) {
         return Ok(false);
     }
 
@@ -709,7 +713,8 @@ fn uv_workspace_config(doc: &DocumentMut) -> UvWorkspaceConfig {
 /// entries that declare a `publish-url`.
 #[derive(Debug, PartialEq, Eq)]
 enum PublishIndex {
-    /// No publish target; publish to the default registry (PyPI).
+    /// No index declares a publish target, so `uv publish` uses its own `publish-url`, PyPI by
+    /// default.
     Default,
     Named(String),
     /// Several publish targets; the user must disambiguate.
@@ -739,10 +744,12 @@ fn publish_target_name(name: Option<&str>, publish_url: Option<&str>) -> Option<
 /// either would let a private package fall through to public PyPI, which is not
 /// recoverable. An unnamed or ambiguous target is refused rather than guessed.
 fn parse_publish_index(source: &str) -> PublishIndex {
-    let Ok(doc) = source.parse::<DocumentMut>() else {
-        return PublishIndex::Default;
-    };
+    source
+        .parse::<DocumentMut>()
+        .map_or(PublishIndex::Default, |doc| publish_index(&doc))
+}
 
+fn publish_index(doc: &DocumentMut) -> PublishIndex {
     let Some(index_item) = doc
         .get("tool")
         .and_then(|t| t.as_table())
@@ -843,13 +850,28 @@ fn extra_args_select_index(extra_args: &[String]) -> bool {
     })
 }
 
+/// Whether `[tool.uv]` sets a `publish-url`, which `uv publish` reads without `--index`.
+fn has_uv_publish_url(doc: &DocumentMut) -> bool {
+    doc.get("tool")
+        .and_then(|tool| tool.get("uv"))
+        .and_then(|uv| uv.get("publish-url"))
+        .and_then(Item::as_str)
+        .is_some_and(|url| !url.trim().is_empty())
+}
+
+/// Whether the manifest names a publish target, through a `publish-url` on a
+/// `[[tool.uv.index]]` entry or in `[tool.uv]`. An ambiguous manifest counts as naming one.
+fn names_publish_index(doc: &DocumentMut) -> bool {
+    !matches!(publish_index(doc), PublishIndex::Default) || has_uv_publish_url(doc)
+}
+
 /// Whether the manifest routes publishing to a private uv index. An ambiguous
 /// manifest counts as private: it is not destined for public PyPI.
 pub(super) fn has_private_publish_index(manifest_path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(manifest_path) else {
-        return false;
-    };
-    !matches!(parse_publish_index(&text), PublishIndex::Default)
+    fs::read_to_string(manifest_path).is_ok_and(|text| {
+        text.parse::<DocumentMut>()
+            .is_ok_and(|doc| names_publish_index(&doc))
+    })
 }
 
 /// Expand a member pattern (plain path or glob) into concrete paths containing pyproject.toml
