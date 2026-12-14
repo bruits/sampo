@@ -1,5 +1,11 @@
 # sampo-core
 
+## 0.23.1 — 2026-12-14
+
+### Patch changes
+
+- [b854501](https://github.com/bruits/sampo/commit/b8545014004325e319e47b50e857a76ea47fbaca) In Python (PyPI) projects, fixed `sampo publish` skipping a package with a `Private :: Do Not Upload` classifier, and `ignore_unpublished` dropping it, when its `pyproject.toml` sets a uv `publish-url`. The package now goes to that index, and Sampo no longer checks public PyPI for its versions. — Thanks @jrandolf!
+
 ## 0.23.0 — 2026-12-11
 
 ### Minor changes
