@@ -19,6 +19,7 @@ serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 reqwest = { version = "0.13", features = ["json", "blocking"] }
 semver = "1.0"
+base64 = "0.22"
 
 [dev-dependencies]
 rustc-hash = "2.0"

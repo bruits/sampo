@@ -200,6 +200,9 @@ struct Config {
 
     /// Paths or glob patterns to upload as release assets (comma or newline separated)
     release_assets: Option<String>,
+
+    /// Commit release and stabilize PRs through the GitHub API, which signs them as the token's identity
+    commit_via_api: bool,
 }
 
 impl Config {
@@ -211,9 +214,7 @@ impl Config {
             .map(|v| Mode::parse(&v))
             .unwrap_or(Mode::Auto);
 
-        let dry_run = std::env::var("INPUT_DRY_RUN")
-            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
-            .unwrap_or(false);
+        let dry_run = env_flag("INPUT_DRY_RUN");
 
         let working_directory = std::env::var("INPUT_WORKING_DIRECTORY")
             .ok()
@@ -290,6 +291,8 @@ impl Config {
             .ok()
             .filter(|v| !v.is_empty());
 
+        let commit_via_api = env_flag("INPUT_COMMIT_VIA_API");
+
         Self {
             mode,
             dry_run,
@@ -312,6 +315,7 @@ impl Config {
             open_discussion,
             discussion_category,
             release_assets,
+            commit_via_api,
         }
     }
 }
@@ -625,20 +629,12 @@ fn prepare_release_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): bump versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    // Force push to release branch (overwrites any existing branch)
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): bump versions and changelogs",
     )?;
 
     // Create PR
@@ -730,19 +726,12 @@ fn prepare_stabilize_pr(
         return Ok(false);
     }
 
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(
-        &[
-            "commit",
-            "-m",
-            "chore(release): stabilize versions and changelogs",
-        ],
-        Some(workspace),
-    )?;
-
-    git::git(
-        &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
-        Some(workspace),
+    commit_and_push(
+        workspace,
+        config,
+        github_client,
+        &pr_branch,
+        "chore(release): stabilize versions and changelogs",
     )?;
 
     github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
@@ -754,6 +743,104 @@ fn prepare_stabilize_pr(
     );
 
     Ok(true)
+}
+
+/// Commit the workspace changes and move `pr_branch` to that commit, overwriting the branch.
+/// With `commit-via-api`, GitHub recreates the commit through its API, so it is signed as the token's
+/// identity, and the local commit only keeps the workspace in the same state as a pushed one.
+fn commit_and_push(
+    workspace: &Path,
+    config: &Config,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
+    git::git(&["add", "-A"], Some(workspace))?;
+    git::git(&["commit", "-m", message], Some(workspace))?;
+
+    if config.commit_via_api {
+        recreate_head_via_api(workspace, github_client, pr_branch, message)
+    } else {
+        git::git(
+            &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
+            Some(workspace),
+        )
+    }
+}
+
+/// Recreate the local `HEAD` commit through the GitHub API on top of the same parent, and move
+/// `pr_branch` to it
+fn recreate_head_via_api(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    pr_branch: &str,
+    message: &str,
+) -> Result<()> {
+    let parent = git::rev_parse("HEAD~1", workspace)?;
+    let base_tree = git::rev_parse("HEAD~1^{tree}", workspace)?;
+    let local_tree = git::rev_parse("HEAD^{tree}", workspace)?;
+    let entries = git::head_changes(workspace)?
+        .into_iter()
+        .map(|change| tree_entry(workspace, github_client, change))
+        .collect::<Result<Vec<_>>>()?;
+    let commit =
+        github_client.create_commit(message, &parent, &base_tree, &local_tree, &entries)?;
+    github_client.force_branch(pr_branch, &commit)?;
+    println!(
+        "Committed {} through the GitHub API on {}",
+        commit, pr_branch
+    );
+    Ok(())
+}
+
+/// Decide what a changed path puts in the tree. `read_blob` returns the content of a blob by ID,
+/// and `upload_blob` stores content as a blob and returns its ID. Each runs only when the path
+/// needs it.
+///
+/// Text goes inline, so that a release stays within GitHub's limit on content-creating requests
+/// whatever the number of files it changes. Only content that is not UTF-8 is uploaded.
+fn tree_source(
+    change: &git::FileChange,
+    read_blob: impl FnOnce(&str) -> Result<Vec<u8>>,
+    upload_blob: impl FnOnce(&[u8]) -> Result<String>,
+) -> Result<github::TreeSource> {
+    match &change.object {
+        Some(object) if !change.is_submodule() => match String::from_utf8(read_blob(object)?) {
+            Ok(content) => Ok(github::TreeSource::Content { content }),
+            Err(binary) => Ok(github::TreeSource::Sha {
+                sha: Some(upload_blob(binary.as_bytes())?),
+            }),
+        },
+        object => Ok(github::TreeSource::Sha {
+            sha: object.clone(),
+        }),
+    }
+}
+
+fn tree_entry(
+    workspace: &Path,
+    github_client: &github::GitHubClient,
+    change: git::FileChange,
+) -> Result<github::TreeEntry> {
+    let source = tree_source(
+        &change,
+        |object| git::output(&["cat-file", "blob", object], workspace),
+        |content| github_client.create_blob(content),
+    )?;
+    Ok(github::TreeEntry {
+        kind: change.tree_type(),
+        path: change.path,
+        mode: change.mode,
+        source,
+    })
+}
+
+/// Whether a boolean action input is `true` or `1`
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value.eq_ignore_ascii_case("true") || value == "1"
+    })
 }
 
 fn sanitized_branch_name(branch: &str) -> String {
@@ -1546,6 +1633,7 @@ mod tests {
             open_discussion: PackageFilter::None,
             discussion_category: None,
             release_assets: None,
+            commit_via_api: false,
         };
         let result = determine_workspace(&config).unwrap();
         assert_eq!(result, PathBuf::from("/test/path"));
@@ -1579,6 +1667,99 @@ mod tests {
             std::env::remove_var("GITHUB_REPOSITORY");
             std::env::remove_var("GITHUB_TOKEN");
         }
+    }
+
+    #[test]
+    fn env_flag_reads_true_and_one_whatever_the_spacing_and_case() {
+        for (value, expected) in [
+            ("true", true),
+            (" True ", true),
+            ("1", true),
+            (" 1 ", true),
+            ("false", false),
+            ("", false),
+            ("yes", false),
+        ] {
+            unsafe { std::env::set_var("SAMPO_TEST_ENV_FLAG", value) };
+            assert_eq!(env_flag("SAMPO_TEST_ENV_FLAG"), expected, "{value:?}");
+        }
+        unsafe { std::env::remove_var("SAMPO_TEST_ENV_FLAG") };
+        assert!(!env_flag("SAMPO_TEST_ENV_FLAG"));
+    }
+
+    fn change(mode: &str, object: Option<&str>) -> git::FileChange {
+        git::FileChange {
+            path: "path".to_string(),
+            mode: mode.to_string(),
+            object: object.map(str::to_string),
+        }
+    }
+
+    fn upload(content: &[u8]) -> Result<String> {
+        assert_eq!(content, [0xff, 0xfe, 0]);
+        Ok("uploaded".to_string())
+    }
+
+    #[test]
+    fn text_goes_inline_without_an_upload() {
+        let source = tree_source(
+            &change("100644", Some("abc")),
+            |object| {
+                assert_eq!(object, "abc");
+                Ok(b"# Changelog\n".to_vec())
+            },
+            |_| panic!("text is not uploaded"),
+        )
+        .unwrap();
+        assert_eq!(
+            source,
+            github::TreeSource::Content {
+                content: "# Changelog\n".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn content_that_is_not_utf8_is_uploaded_as_a_blob() {
+        let source = tree_source(
+            &change("100755", Some("abc")),
+            |_| Ok(vec![0xff, 0xfe, 0]),
+            upload,
+        )
+        .unwrap();
+        assert_eq!(
+            source,
+            github::TreeSource::Sha {
+                sha: Some("uploaded".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_submodule_keeps_its_commit_without_reading_a_blob() {
+        let source = tree_source(
+            &change("160000", Some("abc")),
+            |_| panic!("a submodule has no blob to read"),
+            upload,
+        )
+        .unwrap();
+        assert_eq!(
+            source,
+            github::TreeSource::Sha {
+                sha: Some("abc".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_deletion_has_no_sha_and_reads_no_blob() {
+        let source = tree_source(
+            &change("100644", None),
+            |_| panic!("a deleted path has no blob to read"),
+            upload,
+        )
+        .unwrap();
+        assert_eq!(source, github::TreeSource::Sha { sha: None });
     }
 
     #[test]
