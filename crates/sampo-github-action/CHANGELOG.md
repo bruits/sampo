@@ -1,5 +1,19 @@
 # sampo-github-action
 
+## 0.25.0 — 2026-12-21
+
+### Minor changes
+
+- [df6f4c1](https://github.com/bruits/sampo/commit/df6f4c14c65be7ba05546964c7c5d6135c53ebf9) Added the `commit-via-api` input, so GitHub signs the commits of release and stabilize PRs as the token's identity, such as a GitHub App. It does not work on Forgejo or Gitea. — Thanks @rafaeelaudibert!
+- [627ba77](https://github.com/bruits/sampo/commit/627ba7772bf54ffc7556f53b07b6a2ec68494ac9) **⚠️ breaking change:** In Rust (Cargo) projects, changed Sampo to treat the root crate as a package when `workspace.members` leaves it out, as Cargo does. It is now versioned, changelogged, and tagged like any member, and published even with no changeset unless it sets `publish = false`. Add it to `packages.ignore` to leave it out. — Thanks @jrandolf!
+
+### Patch changes
+
+- [685ff3e](https://github.com/bruits/sampo/commit/685ff3e08ac5931744c978e6954df505958e91ce) Fixed the release step failing on Forgejo when the tag already has a published release, such as on a rerun. — Thanks @vitaliytv!
+- [b854501](https://github.com/bruits/sampo/commit/b8545014004325e319e47b50e857a76ea47fbaca) In Python (PyPI) projects, fixed `sampo publish` skipping a package with a `Private :: Do Not Upload` classifier, and `ignore_unpublished` dropping it, when its `pyproject.toml` sets a uv `publish-url`. The package now goes to that index, and Sampo no longer checks public PyPI for its versions. — Thanks @jrandolf!
+- [12f6bc2](https://github.com/bruits/sampo/commit/12f6bc2d97c15a11498da554eafa6a61bc046852) Fixed updating an existing release pull request on Forgejo. — Thanks @vitaliytv!
+- [627ba77](https://github.com/bruits/sampo/commit/627ba7772bf54ffc7556f53b07b6a2ec68494ac9) Fixed `sampo release` with `bump_dependents = "out-of-range"` requiring `cargo` when a workspace holds Rust crates but the release touches none of them. — Thanks @jrandolf!
+
 ## 0.24.0 — 2026-12-11
 
 ### Minor changes

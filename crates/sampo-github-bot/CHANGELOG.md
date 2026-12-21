@@ -1,6 +1,6 @@
 # sampo-github-bot
 
-## 0.4.19 — 2026-12-11
+## 0.4.19 ... 0.4.20 — 2026-12-21
 
 Version bump only, to follow other packages.
 
