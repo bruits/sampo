@@ -1,5 +1,16 @@
 # @bruits/sampo-linux-arm64
 
+## 0.28.0 — 2026-12-21
+
+### Minor changes
+
+- [627ba77](https://github.com/bruits/sampo/commit/627ba7772bf54ffc7556f53b07b6a2ec68494ac9) **⚠️ breaking change:** In Rust (Cargo) projects, changed Sampo to treat the root crate as a package when `workspace.members` leaves it out, as Cargo does. It is now versioned, changelogged, and tagged like any member, and published even with no changeset unless it sets `publish = false`. Add it to `packages.ignore` to leave it out. — Thanks @jrandolf!
+
+### Patch changes
+
+- [b854501](https://github.com/bruits/sampo/commit/b8545014004325e319e47b50e857a76ea47fbaca) In Python (PyPI) projects, fixed `sampo publish` skipping a package with a `Private :: Do Not Upload` classifier, and `ignore_unpublished` dropping it, when its `pyproject.toml` sets a uv `publish-url`. The package now goes to that index, and Sampo no longer checks public PyPI for its versions. — Thanks @jrandolf!
+- [627ba77](https://github.com/bruits/sampo/commit/627ba7772bf54ffc7556f53b07b6a2ec68494ac9) Fixed `sampo release` with `bump_dependents = "out-of-range"` requiring `cargo` when a workspace holds Rust crates but the release touches none of them. — Thanks @jrandolf!
+
 ## 0.27.0 — 2026-12-11
 
 ### Minor changes
