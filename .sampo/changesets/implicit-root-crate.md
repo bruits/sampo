@@ -1,7 +1,7 @@
 ---
-cargo/sampo: patch
-cargo/sampo-core: patch
-cargo/sampo-github-action: patch
+cargo/sampo: minor
+cargo/sampo-core: minor
+cargo/sampo-github-action: minor
 ---
 
-In Rust (Cargo) projects, fixed Sampo ignoring the root crate when `workspace.members` omits `.`. It is now released like any other member, `packages.ignore` can leave it out, and a plan that gives it a conflicting inherited version is refused before any file is written.
+**⚠️ breaking change:** In Rust (Cargo) projects, changed Sampo to treat the root crate as a package when `workspace.members` leaves it out, as Cargo does. It is now versioned, changelogged, and tagged like any member, and published even with no changeset unless it sets `publish = false`. Add it to `packages.ignore` to leave it out.
