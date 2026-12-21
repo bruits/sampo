@@ -465,7 +465,12 @@ fn version_exists_via_cargo_info(
     let spec = format!("{}@{}", crate_name, version);
     let mut cmd = Command::new("cargo");
     cmd.args(cargo_info_args(&spec, registry));
-    if let Some(dir) = manifest_path.parent() {
+    // A bare `Cargo.toml` has an empty parent, which `current_dir` rejects; the working
+    // directory is already that directory.
+    if let Some(dir) = manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
         cmd.current_dir(dir);
     }
 
@@ -1152,6 +1157,11 @@ fn parse_cargo_workspace_members(
         expand_cargo_member_pattern(root, pattern, &mut paths)?;
     }
 
+    // Cargo includes the root package even when workspace.members omits ".".
+    let root = normalize_path(root);
+    if root_toml.get("package").is_some() && !paths.contains(&root) {
+        paths.push(root);
+    }
     Ok(paths)
 }
 

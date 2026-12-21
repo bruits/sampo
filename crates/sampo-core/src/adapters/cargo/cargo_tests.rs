@@ -173,6 +173,59 @@ fn cargo_discoverer_discovers_single_package() {
 }
 
 #[test]
+fn cargo_discoverer_lists_the_root_package_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"root-pkg\"\nversion=\"0.1.0\"\n\
+         [workspace]\nmembers = [\"crates/*\", \".\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("crates/pkg-a")).unwrap();
+    fs::write(
+        root.join("crates/pkg-a/Cargo.toml"),
+        "[package]\nname=\"pkg-a\"\nversion=\"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let mut names: Vec<_> = discover_cargo(root)
+        .unwrap()
+        .into_iter()
+        .map(|package| package.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["pkg-a", "root-pkg"]);
+}
+
+#[test]
+fn cargo_discoverer_finds_a_dependency_on_the_implicit_root_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"root-pkg\"\nversion=\"0.1.0\"\n\
+         [workspace]\nmembers = [\"pkg-a\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("pkg-a")).unwrap();
+    fs::write(
+        root.join("pkg-a/Cargo.toml"),
+        "[package]\nname=\"pkg-a\"\nversion=\"0.1.0\"\n[dependencies]\nroot-pkg={ path=\"..\" }\n",
+    )
+    .unwrap();
+
+    // A root that is not normalised, as a relative `working-directory` gives.
+    fs::create_dir_all(root.join("sub")).unwrap();
+    let packages = discover_cargo(&root.join("sub/..")).unwrap();
+    let pkg_a = packages.iter().find(|p| p.name == "pkg-a").unwrap();
+
+    assert!(pkg_a.internal_deps.contains("cargo/root-pkg"));
+}
+
+#[test]
 fn cargo_discoverer_detects_internal_deps() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

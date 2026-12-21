@@ -22,7 +22,7 @@ const NPM_MANIFEST: &str = r#"{"name":"shared","version":"2.0.0"}"#;
 
 /// A crate and an npm package share a name. Only the crate has a committed lockfile and
 /// inherits the workspace version, so any Cargo work in an npm-only run shows.
-fn write_colliding_workspace(root: &Path) {
+fn write_colliding_workspace(root: &Path, bump_dependents: &str) {
     fs::write(root.join("Cargo.toml"), ROOT_MANIFEST).unwrap();
     fs::create_dir_all(root.join("crates/shared/src")).unwrap();
     fs::write(
@@ -44,7 +44,7 @@ fn write_colliding_workspace(root: &Path) {
     fs::create_dir_all(root.join(".sampo/changesets")).unwrap();
     fs::write(
         root.join(".sampo/config.toml"),
-        "[git]\nrelease_branches = [\"main\"]\n",
+        format!("[git]\nrelease_branches = [\"main\"]\n[packages]\nbump_dependents = \"{bump_dependents}\"\n"),
     )
     .unwrap();
     fs::write(
@@ -56,14 +56,25 @@ fn write_colliding_workspace(root: &Path) {
 
 #[test]
 fn an_npm_release_with_a_shared_name_does_not_require_cargo() {
+    for policy in ["always", "out-of-range"] {
+        assert_npm_only_release(policy);
+    }
+}
+
+fn assert_npm_only_release(bump_dependents: &str) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write_colliding_workspace(root);
+    write_colliding_workspace(root, bump_dependents);
     let _guard = common::use_only(&root.join("empty-bin"));
+    // cargo test sets CARGO to its absolute path, which cargo_metadata uses before PATH.
+    // SAFETY: Both tests in this binary hold the use_only guard during environment access.
+    unsafe { std::env::remove_var("CARGO") };
 
-    let output = sampo_core::run_release(root, false).unwrap();
-    assert_eq!(output.released_packages.len(), 1);
-    assert_eq!(output.released_packages[0].identifier, "npm/shared");
+    for dry_run in [true, false] {
+        let output = sampo_core::run_release(root, dry_run).unwrap();
+        assert_eq!(output.released_packages.len(), 1);
+        assert_eq!(output.released_packages[0].identifier, "npm/shared");
+    }
 
     assert_eq!(
         fs::read_to_string(root.join("Cargo.toml")).unwrap(),
@@ -86,7 +97,7 @@ fn an_npm_release_with_a_shared_name_does_not_require_cargo() {
 fn entering_pre_release_for_an_npm_package_with_a_shared_name_does_not_require_cargo() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write_colliding_workspace(root);
+    write_colliding_workspace(root, "always");
     let _guard = common::use_only(&root.join("empty-bin"));
 
     let changes = sampo_core::enter_prerelease(root, &["npm/shared".to_string()], "alpha").unwrap();
