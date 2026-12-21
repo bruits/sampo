@@ -74,7 +74,7 @@ inputs:
     description: "GitHub token to create/update PRs (defaults to GITHUB_TOKEN env)"
     required: false
   commit-via-api:
-    description: "If true, commit release and stabilize PRs through the GitHub API, so GitHub signs them as the token's identity"
+    description: "If true, commit release and stabilize PRs through the GitHub API with github-token, so GitHub signs them as that token's identity, such as GITHUB_TOKEN or a GitHub App. Not available on Forgejo or Gitea"
     required: false
     default: "false"
   use-local-build:

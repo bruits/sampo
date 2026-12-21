@@ -2,4 +2,4 @@
 cargo/sampo-github-action: minor
 ---
 
-Added the `commit-via-api` input. With it, the action commits the release and stabilize PRs through the GitHub API instead of pushing a local commit, so GitHub signs them as the token's identity, such as a GitHub App, and the PR branch moves in one update.
+Added the `commit-via-api` input, so GitHub signs the commits of release and stabilize PRs as the token's identity, such as a GitHub App. It does not work on Forgejo or Gitea.
