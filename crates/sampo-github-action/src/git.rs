@@ -75,6 +75,9 @@ pub fn rev_parse(revision: &str, cwd: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+const MISSING_MODE: &str = "000000";
+const SUBMODULE_MODE: &str = "160000";
+
 /// A file a commit changed, as a tree entry on top of its parent's tree
 #[derive(Debug, PartialEq, Eq)]
 pub struct FileChange {
@@ -85,15 +88,20 @@ pub struct FileChange {
 }
 
 impl FileChange {
-    /// A submodule entry points at a commit, which a tree takes by ID, while a file's content is
-    /// uploaded as a blob.
+    /// A submodule entry points at a commit, which a tree takes by ID, not at a blob.
     pub fn is_submodule(&self) -> bool {
         self.mode == SUBMODULE_MODE
     }
-}
 
-const MISSING_MODE: &str = "000000";
-const SUBMODULE_MODE: &str = "160000";
+    /// The `type` of the tree entry: a submodule is a `commit`, anything else a `blob`
+    pub fn tree_type(&self) -> &'static str {
+        if self.is_submodule() {
+            "commit"
+        } else {
+            "blob"
+        }
+    }
+}
 
 /// The files `HEAD` changed from its parent. Renames come back as a deletion and an addition, which
 /// is how a tree records them.
@@ -149,6 +157,9 @@ mod tests {
         let run = |args: &[&str]| git(args, Some(dir)).unwrap();
         run(&["init", "-q"]);
         setup_bot_user(dir).unwrap();
+        // The user's own git configuration must not sign the commits or run their hooks.
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "core.hooksPath", "/dev/null"]);
         std::fs::write(dir.join("old changeset.md"), "changeset\n").unwrap();
         std::fs::write(dir.join("Cargo.toml"), "version = \"1.0.0\"\n").unwrap();
         std::fs::write(dir.join("run.sh"), "echo run\n").unwrap();
@@ -179,5 +190,18 @@ mod tests {
                 change("run.sh", "100755", blob("run.sh")),
             ]
         );
+    }
+
+    #[test]
+    fn only_a_submodule_is_a_commit_in_the_tree() {
+        let change = |mode: &str| FileChange {
+            path: "path".to_string(),
+            mode: mode.to_string(),
+            object: Some("abc".to_string()),
+        };
+        assert_eq!(change("160000").tree_type(), "commit");
+        for mode in ["100644", "100755", "120000"] {
+            assert_eq!(change(mode).tree_type(), "blob");
+        }
     }
 }

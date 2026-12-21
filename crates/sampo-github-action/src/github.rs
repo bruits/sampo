@@ -46,14 +46,12 @@ pub struct TreeEntry {
 }
 
 /// What a tree entry holds
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum TreeSource {
     /// An existing object, or a deleted path when `sha` is `None`
     Sha { sha: Option<String> },
-    /// UTF-8 text that GitHub stores as a blob while it creates the tree. Sending text this way
-    /// keeps a release to a fixed number of API calls, below GitHub's limit on content-creating
-    /// requests, however many files it changes.
+    /// UTF-8 text, which GitHub stores as a blob while it creates the tree
     Content { content: String },
 }
 
@@ -405,11 +403,15 @@ impl GitHubClient {
 
     /// Commit `entries` on top of `parent`, whose tree is `base_tree`, and return the commit ID.
     /// GitHub signs a commit it creates this way as the token's identity, such as a GitHub App.
+    ///
+    /// Git names a tree after its content, so the tree GitHub builds must be `local_tree`, the one
+    /// of the commit this recreates. If it is not, nothing is committed.
     pub fn create_commit(
         &self,
         message: &str,
         parent: &str,
         base_tree: &str,
+        local_tree: &str,
         entries: &[TreeEntry],
     ) -> Result<String> {
         let tree = self.create_git_object(
@@ -419,6 +421,15 @@ impl GitHubClient {
                 tree: entries,
             },
         )?;
+        if tree != local_tree {
+            return Err(ActionError::SampoCommandFailed {
+                operation: "github-create-tree".to_string(),
+                message: format!(
+                    "GitHub built tree {} where the local commit has {}, so the branch was not updated",
+                    tree, local_tree
+                ),
+            });
+        }
         self.create_git_object(
             "commit",
             &CreateCommitPayload {
@@ -432,6 +443,28 @@ impl GitHubClient {
     /// Point `branch` at `sha` in one update, creating the branch when it does not exist
     pub fn force_branch(&self, branch: &str, sha: &str) -> Result<()> {
         let ref_url = format!(
+            "{}/repos/{}/git/ref/heads/{}",
+            self.api_url, self.repo, branch
+        );
+        let response = send(
+            self.request(Method::GET, &ref_url),
+            "github-get-ref",
+            &format!("HTTP request to {} failed", ref_url),
+        )?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return self.create_branch(branch, sha);
+        }
+        check_status(response, "github-get-ref", |status, error_text| {
+            format!(
+                "Failed to look up branch {} ({}): {}",
+                branch, status, error_text
+            )
+        })?;
+        self.update_branch(branch, sha)
+    }
+
+    fn update_branch(&self, branch: &str, sha: &str) -> Result<()> {
+        let ref_url = format!(
             "{}/repos/{}/git/refs/heads/{}",
             self.api_url, self.repo, branch
         );
@@ -441,17 +474,16 @@ impl GitHubClient {
             "github-update-ref",
             &format!("HTTP request to {} failed", ref_url),
         )?;
-        // GitHub answers 422 when the branch does not exist yet.
-        if response.status() != StatusCode::UNPROCESSABLE_ENTITY {
-            check_status(response, "github-update-ref", |status, error_text| {
-                format!(
-                    "Failed to update branch {} ({}): {}",
-                    branch, status, error_text
-                )
-            })?;
-            return Ok(());
-        }
+        check_status(response, "github-update-ref", |status, error_text| {
+            format!(
+                "Failed to update branch {} ({}): {}",
+                branch, status, error_text
+            )
+        })?;
+        Ok(())
+    }
 
+    fn create_branch(&self, branch: &str, sha: &str) -> Result<()> {
         let refs_url = format!("{}/repos/{}/git/refs", self.api_url, self.repo);
         let response = send(
             self.request(Method::POST, &refs_url)
@@ -1193,6 +1225,91 @@ mod tests {
                     {"path": ".sampo/changesets/done.md", "mode": "100644", "type": "blob", "sha": null},
                 ],
             })
+        );
+    }
+
+    #[test]
+    fn force_branch_updates_a_branch_that_exists() {
+        let (client, requests) = serve_api(&[("200 OK", "{}"), ("200 OK", "{}")]);
+        client.force_branch("release/main", "abc").unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "GET /repos/owner/repo/git/ref/heads/release/main",
+                r#"PATCH /repos/owner/repo/git/refs/heads/release/main {"sha":"abc","force":true}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn force_branch_creates_a_branch_that_is_missing() {
+        let (client, requests) = serve_api(&[
+            ("404 Not Found", r#"{"message":"Not Found"}"#),
+            ("201 Created", "{}"),
+        ]);
+        client.force_branch("release/main", "abc").unwrap();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "GET /repos/owner/repo/git/ref/heads/release/main",
+                r#"POST /repos/owner/repo/git/refs {"ref":"refs/heads/release/main","sha":"abc"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_branch_update_is_reported_as_it_is() {
+        let (client, requests) = serve_api(&[
+            ("200 OK", "{}"),
+            (
+                "422 Unprocessable Entity",
+                r#"{"message":"Cannot force-push to this branch"}"#,
+            ),
+        ]);
+        let error = client.force_branch("release/main", "abc").unwrap_err();
+        assert!(error.to_string().contains("Cannot force-push"), "{error}");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_branch_lookup_writes_nothing() {
+        let (client, requests) =
+            serve_api(&[("403 Forbidden", r#"{"message":"Resource not accessible"}"#)]);
+        let error = client.force_branch("release/main", "abc").unwrap_err();
+        assert!(error.to_string().contains("Resource not accessible"));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_commit_stops_when_github_builds_another_tree() {
+        let (client, requests) = serve_api(&[("201 Created", r#"{"sha":"remote"}"#)]);
+        let error = client
+            .create_commit("message", "parent", "base", "local", &[])
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("remote") && error.contains("local"),
+            "{error}"
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [r#"POST /repos/owner/repo/git/trees {"base_tree":"base","tree":[]}"#]
+        );
+    }
+
+    #[test]
+    fn create_commit_commits_the_tree_it_checked() {
+        let (client, requests) = serve_api(&[
+            ("201 Created", r#"{"sha":"local"}"#),
+            ("201 Created", r#"{"sha":"commit"}"#),
+        ]);
+        let commit = client
+            .create_commit("message", "parent", "base", "local", &[])
+            .unwrap();
+        assert_eq!(commit, "commit");
+        assert_eq!(
+            requests.lock().unwrap()[1],
+            r#"POST /repos/owner/repo/git/commits {"message":"message","tree":"local","parents":["parent"]}"#
         );
     }
 }
