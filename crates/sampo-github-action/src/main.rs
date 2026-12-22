@@ -35,6 +35,7 @@ fn options_from_inputs() -> Options {
         dry_run: env_flag("INPUT_DRY_RUN"),
         signature: Signature::GitHubAction,
         job_forge_only: true,
+        accept_any_checkout: true,
         base_branch: input("INPUT_BASE_BRANCH"),
         pr_branch: input("INPUT_PR_BRANCH"),
         pr_title: input("INPUT_PR_TITLE"),

@@ -47,6 +47,7 @@ Sampo is a Rust monorepo using [Cargo workspaces](https://doc.rust-lang.org/book
 | `crates/sampo-github-bot` | The GitHub App that asks pull requests for missing changesets, deployed to [Fly.io](https://fly.io) |
 | `packages/sampo` | The npm shim that runs the CLI binary for the user's platform |
 | `packages/sampo-<os>-<arch>` | One platform package per OS and architecture, published with the CLI binary as `@bruits/sampo-<os>-<arch>` |
+| `ci/gitlab` | The job template that runs the CLI in GitLab CI |
 | `scripts/` | The release script that extracts the CLI binaries into the npm platform packages |
 | `.sampo/` | Sampo's own configuration and pending changesets |
 

@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -67,16 +67,21 @@ impl GitServer {
         let status = Command::new("git")
             .current_dir(checkout)
             .args(["push", "--quiet"])
-            .arg(self.root.path().join("owner/repo.git"))
+            .arg(self.repository())
             .arg("main")
             .status()
             .unwrap();
         assert!(status.success());
     }
 
+    /// The bare repository it serves.
+    pub fn repository(&self) -> PathBuf {
+        self.root.path().join("owner/repo.git")
+    }
+
     pub fn refs(&self, prefix: &str) -> String {
         let output = Command::new("git")
-            .current_dir(self.root.path().join("owner/repo.git"))
+            .current_dir(self.repository())
             .args(["for-each-ref", "--format=%(refname:lstrip=2)", prefix])
             .output()
             .unwrap();
@@ -86,7 +91,7 @@ impl GitServer {
     /// The content of `path` at the tip of `branch`.
     pub fn file(&self, branch: &str, path: &str) -> String {
         let output = Command::new("git")
-            .current_dir(self.root.path().join("owner/repo.git"))
+            .current_dir(self.repository())
             .args(["show", &format!("{branch}:{path}")])
             .output()
             .unwrap();

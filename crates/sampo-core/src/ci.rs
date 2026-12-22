@@ -97,6 +97,10 @@ fn run_command(workspace: &Path, options: &Options, published: &mut bool) -> Res
         )));
     }
 
+    if !options.accept_any_checkout {
+        checkout.check_history()?;
+    }
+
     // A wrong `[distribute]` entry fails here, while nothing is published yet.
     if config.distributes() && options.command != Command::Release {
         check_distribute_config(workspace)?;

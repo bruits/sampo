@@ -172,6 +172,15 @@ impl ForgeClient {
         }
     }
 
+    /// Fails when the token can never open a pull request or merge request, whatever its rights.
+    /// Asks nothing of the forge, so that a run can check before it pushes a branch.
+    pub(crate) fn check_change_request_token(&self) -> Result<()> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::check_merge_request_token(self),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => Ok(()),
+        }
+    }
+
     /// Opens the pull request or merge request from `head` into `base`, or updates the open one.
     pub fn ensure_change_request(
         &self,

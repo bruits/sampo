@@ -47,6 +47,7 @@ fn post_merge_publish(
 ) -> Result<Vec<String>> {
     // Setup git identity for tag creation
     if !options.dry_run {
+        checkout.check_push()?;
         checkout.set_identity(options.signature)?;
     }
 

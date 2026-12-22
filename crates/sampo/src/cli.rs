@@ -177,7 +177,7 @@ pub struct CiRunArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Append `released` and `published` to this file, as key=value lines. Keep it outside the checkout, or ignored by git [default: $GITHUB_OUTPUT, if set]
+    /// Append `released` and `published` to this file, as key=value lines [default: $GITHUB_OUTPUT, if set]
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
 }

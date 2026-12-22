@@ -366,6 +366,24 @@ fn reads_what_each_forge_says_of_the_repository() {
     }
 }
 
+#[test]
+fn a_project_gitlab_hides_from_a_job_token_names_the_token_to_set() {
+    const HINT: &str = ". GitLab's CI_JOB_TOKEN cannot read the project: set GITLAB_TOKEN to an access token that can.";
+    let job = || Token::GitLabJob("secret".into());
+    for (status, token, is_hinted) in [
+        ("404 Not Found", job(), true),
+        ("403 Forbidden", job(), true),
+        ("500 Internal Server Error", job(), false),
+        ("404 Not Found", Token::Access("secret".into()), false),
+    ] {
+        let forge = StandIn::serve(move |_, _| (status, "{}".into()));
+        let client = forge.client_with(ForgeKind::GitLab, "owner/repo", Some(token));
+        let error = client.repository().unwrap_err().to_string();
+        let hint = if is_hinted { HINT } else { "" };
+        assert!(error.ends_with(&format!("{status}: {{}}{hint}")), "{error}");
+    }
+}
+
 /// The one asset of a release that lists it at `address`, as `kind` answers.
 fn asset_at(kind: ForgeKind, address: &str, digest: Option<&str>) -> (&'static str, String) {
     ok(match kind {
@@ -881,7 +899,7 @@ fn a_gitlab_job_token_is_refused_before_any_request() {
         .ensure_change_request("release/main", "main", "Release", "body")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("GITLAB_TOKEN"), "{error}");
+    assert!(error.contains("Set GITLAB_TOKEN"), "{error}");
     assert!(forge.requests().is_empty());
 }
 

@@ -13,6 +13,10 @@ pub struct Options {
     /// Never write to the forge the configuration names. Without this, a run does in a CI that
     /// Sampo does not recognise, which does not say what forge its job is on.
     pub job_forge_only: bool,
+    /// Take the checkout as it comes, which the GitHub Action has always done and only it should:
+    /// - a shallow clone is accepted, though a release computed from one may be wrong,
+    /// - release and stabilize PRs also commit the files that were untracked before the run.
+    pub accept_any_checkout: bool,
     /// The branch release PRs merge into, or the current one.
     pub base_branch: Option<String>,
     /// The branch of the release PR, or `release/<branch>`.

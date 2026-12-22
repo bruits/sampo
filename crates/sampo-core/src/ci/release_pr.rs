@@ -1,4 +1,4 @@
-use super::git::{self, Checkout, FileChange};
+use super::git::{self, Checkout, FileChange, Worktree};
 use super::options::Options;
 use super::pr_body::build_release_pr_body;
 use crate::errors::Result;
@@ -94,21 +94,25 @@ pub(super) fn prepare_release_pr(
         body
     };
 
+    client.check_change_request_token()?;
     checkout.set_identity(options.signature)?;
     checkout.fetch()?;
 
-    checkout.on_branch(&pr_branch, &format!("origin/{base_branch}"), || {
+    let start_point = format!("origin/{base_branch}");
+    let takes_untracked = options.accept_any_checkout;
+    checkout.on_branch(&pr_branch, &start_point, takes_untracked, |worktree| {
         // Apply release (no tags)
         release_on(Some(branch), workspace, false)?;
 
         // Check for changes and commit
-        if !git::has_changes(workspace)? {
+        if !worktree.has_changes()? {
             println!("No file changes after release. Skipping commit/PR.");
             return Ok(false);
         }
 
         commit_and_push(
             checkout,
+            worktree,
             options,
             client,
             &pr_branch,
@@ -156,14 +160,13 @@ pub(super) fn prepare_stabilize_pr(
 
     checkout.set_identity(options.signature)?;
     checkout.fetch()?;
-    checkout.on_branch(&pr_branch, &format!("origin/{base_branch}"), || {
+    let start_point = format!("origin/{base_branch}");
+    let takes_untracked = options.accept_any_checkout;
+    checkout.on_branch(&pr_branch, &start_point, takes_untracked, |worktree| {
         let plan = capture_stabilize_plan(workspace, branch)?;
         if !plan.has_changes {
             println!("No stable release changes detected. Skipping stabilize PR.");
-            git::git(
-                &["reset", "--hard", &format!("origin/{}", base_branch)],
-                Some(workspace),
-            )?;
+            git::git(&["reset", "--hard", &start_point], Some(workspace))?;
             return Ok(false);
         }
 
@@ -174,28 +177,24 @@ pub(super) fn prepare_stabilize_pr(
                 println!(
                     "No applicable package changes for stabilize PR body. Skipping PR creation.",
                 );
-                git::git(
-                    &["reset", "--hard", &format!("origin/{}", base_branch)],
-                    Some(workspace),
-                )?;
+                git::git(&["reset", "--hard", &start_point], Some(workspace))?;
                 return Ok(false);
             }
             body
         };
 
+        client.check_change_request_token()?;
         stabilize_on(Some(branch), workspace, false)?;
 
-        if !git::has_changes(workspace)? {
+        if !worktree.has_changes()? {
             println!("No file changes after stabilize release. Skipping commit/PR.");
-            git::git(
-                &["reset", "--hard", &format!("origin/{}", base_branch)],
-                Some(workspace),
-            )?;
+            git::git(&["reset", "--hard", &start_point], Some(workspace))?;
             return Ok(false);
         }
 
         commit_and_push(
             checkout,
+            worktree,
             options,
             client,
             &pr_branch,
@@ -218,14 +217,14 @@ pub(super) fn prepare_stabilize_pr(
 /// identity, and the local commit only keeps the workspace in the same state as a pushed one.
 fn commit_and_push(
     checkout: &Checkout,
+    worktree: &Worktree,
     options: &Options,
     client: &ForgeClient,
     pr_branch: &str,
     message: &str,
 ) -> Result<()> {
     let workspace = checkout.root;
-    git::git(&["add", "-A"], Some(workspace))?;
-    git::git(&["commit", "-m", message], Some(workspace))?;
+    worktree.commit(message)?;
 
     if options.commit_via_api {
         recreate_head_via_api(workspace, client, pr_branch, message)

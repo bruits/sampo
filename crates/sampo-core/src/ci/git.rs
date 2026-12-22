@@ -5,6 +5,7 @@ use crate::forge::GITLAB_JOB_USER;
 use crate::git::{config_value, credential_helper};
 use crate::{Config, Forge, ForgeClient, ForgeKind, Token};
 use reqwest::Url;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -104,21 +105,31 @@ impl<'a> Checkout<'a> {
     }
 
     /// Runs `work` on `branch`, created or moved to `start_point`, then goes back to what was
-    /// checked out, for the steps that follow the run.
+    /// checked out, for the steps that follow the run. Files that are untracked before `work` count
+    /// as its changes with `takes_untracked` only.
     pub fn on_branch<T>(
         &self,
         branch: &str,
         start_point: &str,
-        work: impl FnOnce() -> Result<T>,
+        takes_untracked: bool,
+        work: impl FnOnce(&Worktree) -> Result<T>,
     ) -> Result<T> {
         let start = head(self.root)?;
         git(&["checkout", "-B", branch, start_point], Some(self.root))?;
-        let error = match work() {
+        let worktree = Worktree {
+            root: self.root,
+            left_out: if takes_untracked {
+                None
+            } else {
+                Some(untracked(self.root)?)
+            },
+        };
+        let error = match work(&worktree) {
             Ok(done) => return checkout(&start, self.root).map(|()| done),
             Err(error) => error,
         };
         // Git would carry the changes of an unfinished release over to where the run started.
-        let returned = match has_changes(self.root) {
+        let returned = match worktree.has_changes() {
             Ok(false) => checkout(&start, self.root).is_ok(),
             _ => false,
         };
@@ -126,6 +137,18 @@ impl<'a> Checkout<'a> {
             eprintln!("Warning: the checkout is left on {branch}. It was on {start}.");
         }
         Err(error)
+    }
+
+    /// Refuses a shallow clone. Git credits there every earlier change to the oldest commit it has,
+    /// and the tags that say what is released are often missing.
+    pub fn check_history(&self) -> Result<()> {
+        let shallow = output(&["rev-parse", "--is-shallow-repository"], self.root);
+        if shallow.is_ok_and(|answer| answer.trim_ascii() == b"true") {
+            return Err(SampoError::Git(
+                "this checkout is a shallow clone, without the history and tags a release is computed from. Fetch them all, with GIT_DEPTH: 0 in GitLab CI, or fetch-depth: 0 on actions/checkout.".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn fetch(&self) -> Result<()> {
@@ -137,26 +160,70 @@ impl<'a> Checkout<'a> {
 
     /// Pushes `refspec` to `origin`.
     pub fn push(&self, refspec: &str, force: bool) -> Result<()> {
-        let action = format!(
-            "git push origin {refspec}{}",
-            if force { " --force" } else { "" }
-        );
-        let remote = self.remote_url(&["remote", "get-url", "--push", "origin"]);
-        let as_job = remote.is_some() && matches!(self.token, Some(Token::GitLabJob(_)));
-        run(&mut self.push_command(remote.as_ref(), refspec, force), &action).map_err(|error| {
-            let SampoError::Git(message) = error else {
-                return error;
-            };
-            if !as_job {
-                return SampoError::Git(message);
-            }
-            SampoError::Git(format!(
-                "{message}. A job token can only push when its project allows it: set GITLAB_TOKEN to an access token, or turn on \"Allow Git push requests to the repository\" in the job token permissions of the project."
-            ))
-        })
+        self.push_with(refspec, if force { &["--force"] } else { &[] })
     }
 
-    fn push_command(&self, remote: Option<&(String, Url)>, refspec: &str, force: bool) -> Command {
+    /// Asks GitLab whether it takes a push, without making one. Its job token cannot push by
+    /// default and its access tokens all expire, which has to show before a package is out: the
+    /// first release of one gets no tag from a rerun. A protected tag is only refused later.
+    pub fn check_push(&self) -> Result<()> {
+        match &self.forge {
+            Some(forge) if forge.kind == ForgeKind::GitLab => {
+                self.push_with("HEAD:refs/tags/sampo-push-check", &["--dry-run", "--quiet"])
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn push_with(&self, refspec: &str, flags: &[&str]) -> Result<()> {
+        let action = ["git push origin", refspec]
+            .iter()
+            .chain(flags)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let remote = self.remote_url(&["remote", "get-url", "--push", "origin"]);
+        run(
+            &mut self.push_command(remote.as_ref(), refspec, flags),
+            &action,
+        )
+        .map_err(
+            |error| match (error, self.push_hint(remote.as_ref(), refspec)) {
+                (SampoError::Git(message), Some(hint)) => {
+                    SampoError::Git(format!("{message}. {hint}"))
+                }
+                (error, _) => error,
+            },
+        )
+    }
+
+    /// What to check when GitLab refuses a push made with Sampo's token.
+    fn push_hint(&self, remote: Option<&(String, Url)>, refspec: &str) -> Option<&'static str> {
+        let (written, url) = remote?;
+        let is_ours = |user: Option<String>| {
+            user.is_none_or(|user| user.is_empty() || user == GITLAB_JOB_USER)
+        };
+        if !is_ours(user_of(written)) || !is_ours(self.stored_user(url)) {
+            return None;
+        }
+        match (self.token.as_ref()?, self.forge.as_ref()?.kind) {
+            (Token::GitLabJob(_), _) => Some(
+                "A job token can only push when its project allows it: set GITLAB_TOKEN to an access token, or turn on \"Allow Git push requests to the repository\" in the job token permissions of the project.",
+            ),
+            // A tag goes on its own once the check passed: the token is good, the tag protected.
+            (Token::Access(_), ForgeKind::GitLab) if refspec.starts_with("HEAD:") => Some(
+                "GITLAB_TOKEN may be expired or revoked, or lack the write_repository scope or the Developer role.",
+            ),
+            _ => None,
+        }
+    }
+
+    fn push_command(
+        &self,
+        remote: Option<&(String, Url)>,
+        refspec: &str,
+        flags: &[&str],
+    ) -> Command {
         let mut command = self.authenticated(remote.map(|(_, url)| url));
         // Git takes the credentials of a URL before any other, and GitLab CI leaves there a job
         // token that may not push. Any other user in it was put there to push as them.
@@ -171,10 +238,7 @@ impl<'a> Checkout<'a> {
             }
             _ => "origin",
         };
-        command.args(["push", target, refspec]);
-        if force {
-            command.arg("--force");
-        }
+        command.args(["push", target, refspec]).args(flags);
         command
     }
 
@@ -236,6 +300,79 @@ impl<'a> Checkout<'a> {
     }
 }
 
+/// The files of a checkout, while a run changes them
+pub(super) struct Worktree<'a> {
+    root: &'a Path,
+    /// The files that were untracked before the run, such as the artifacts of earlier CI jobs, when
+    /// they are not its changes
+    left_out: Option<HashSet<Vec<u8>>>,
+}
+
+impl Worktree<'_> {
+    pub fn has_changes(&self) -> Result<bool> {
+        let Some(left_out) = &self.left_out else {
+            return is_dirty(&["status", "--porcelain"], self.root);
+        };
+        Ok(is_dirty(
+            &["status", "--porcelain", "--untracked-files=no"],
+            self.root,
+        )? || !untracked(self.root)?.is_subset(left_out))
+    }
+
+    pub fn commit(&self, message: &str) -> Result<()> {
+        match &self.left_out {
+            None => git(&["add", "-A"], Some(self.root))?,
+            Some(left_out) => {
+                git(&["add", "-u"], Some(self.root))?;
+                // Adding everything and removing these after would first read them all, and fail on
+                // a cloned repository without a commit.
+                add(untracked(self.root)?.difference(left_out), self.root)?;
+            }
+        }
+        git(&["commit", "-m", message], Some(self.root))
+    }
+}
+
+fn is_dirty(status: &[&str], cwd: &Path) -> Result<bool> {
+    Ok(!output(status, cwd)?.trim_ascii().is_empty())
+}
+
+/// The paths git neither tracks nor ignores
+fn untracked(cwd: &Path) -> Result<HashSet<Vec<u8>>> {
+    let paths = output(&["ls-files", "--others", "--exclude-standard", "-z"], cwd)?;
+    Ok(paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Stage `paths`, given on the standard input for they can be many, and taken literally
+fn add<'a>(paths: impl Iterator<Item = &'a Vec<u8>>, cwd: &Path) -> Result<()> {
+    let mut child = Command::new("git")
+        .args(["update-index", "--add", "-z", "--stdin"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    // When git stops early, its status says more than the broken pipe.
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut stdin| stdin.write_all(&input));
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(SampoError::Git(format!(
+            "git update-index failed with status {status}"
+        )));
+    }
+    Ok(written?)
+}
+
 fn user_of(url: &str) -> Option<String> {
     Url::parse(url).ok().map(|url| url.username().to_string())
 }
@@ -274,13 +411,6 @@ pub(super) fn git(args: &[&str], cwd: Option<&Path>) -> Result<()> {
         cmd.current_dir(dir);
     }
     run(&mut cmd, &format!("git {}", args.join(" ")))
-}
-
-/// Check if the git repository has uncommitted changes
-pub(super) fn has_changes(cwd: &Path) -> Result<bool> {
-    Ok(!output(&["status", "--porcelain"], cwd)?
-        .trim_ascii()
-        .is_empty())
 }
 
 /// Run a git command and return its standard output
@@ -439,16 +569,17 @@ mod tests {
 
         let checkout = checkout_on(root, ForgeKind::Forgejo, None);
         let fail = |is_dirty: bool| {
-            let work = || -> Result<()> {
+            let work = |_: &Worktree| -> Result<()> {
                 if is_dirty {
                     std::fs::write(root.join("CHANGELOG.md"), "half")?;
                 }
                 Err(SampoError::Release("first".into()))
             };
-            let error = checkout.on_branch("release/main", "main", work);
+            let error = checkout.on_branch("release/main", "main", false, work);
             assert!(matches!(error, Err(SampoError::Release(_))), "{error:?}");
             head(root).unwrap()
         };
+        std::fs::write(root.join("artifact"), "built before").unwrap();
         assert_eq!(fail(false), "main");
         assert_eq!(fail(true), "release/main");
         assert!(root.join("CHANGELOG.md").exists());

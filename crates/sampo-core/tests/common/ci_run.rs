@@ -222,6 +222,20 @@ pub fn git(repo: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+/// The files that differ between `main` and `branch`
+pub fn changed_files(repo: &Path, branch: &str) -> Vec<String> {
+    let output = Command::new("git")
+        .args(["diff", "--name-only", "--no-renames", "-z", "main", branch])
+        .current_dir(repo)
+        .output()
+        .expect("failed to compare branches");
+    assert_success(&output);
+    String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn list_tags(repo: &Path) -> String {
     let output = Command::new("git")
         .args(["tag", "--list"])

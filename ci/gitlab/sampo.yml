@@ -1,0 +1,67 @@
+# Opens the release merge request of a project that uses Sampo, and publishes once it is merged.
+# Documentation: https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#gitlab-ci
+#
+# Needs GitLab 17.0 or later, and a GITLAB_TOKEN variable.
+
+spec:
+  inputs:
+    command:
+      description: "What the job runs: `auto` opens or updates the release merge request while changesets are pending and publishes otherwise, `publish` only publishes."
+      default: auto
+      options: [auto, publish]
+    create-release:
+      description: "Which packages get a GitLab release for each new tag: `true` for all, `false` for none, or a comma-separated list of names."
+      default: "true"
+    release-assets:
+      description: "Files to attach to the releases, as paths or globs separated by commas or new lines. `dist/*.zip => app.zip` renames a file."
+      default: ""
+    args:
+      description: "Other options of `sampo ci`, as written in a shell, such as `--pr-title \"Next release\"`."
+      default: ""
+    stage:
+      description: "Stage of the job."
+      default: deploy
+    image:
+      description: "Image of the job. It needs git, the tools that publish your packages, and npm or Cargo to install Sampo. From npm, Sampo needs glibc 2.39 or later, as in `node:24-trixie`."
+      default: rust:1
+    version:
+      description: "Version of Sampo to install, such as `0.29.0`, or the latest when empty. Ignored when the image already has a `sampo` command."
+      default: ""
+      regex: ^(\d+\.\d+\.\d+)?$
+---
+sampo:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    # GitLab leaves CI_COMMIT_BRANCH out of tag and merge request pipelines. The tags and the
+    # branches Sampo pushes start pipelines of their own, which must not release again.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  # One release at a time, which a newer pipeline does not cancel once it has started.
+  resource_group: sampo
+  interruptible: false
+  variables:
+    # Sampo reads the whole history, and the tags.
+    GIT_DEPTH: "0"
+    SAMPO_CREATE_RELEASE: $[[ inputs.create-release ]]
+    SAMPO_RELEASE_ASSETS: $[[ inputs.release-assets ]]
+  script:
+    - |
+      if ! command -v sampo; then
+        version="$[[ inputs.version ]]"
+        prefix="$HOME/.local/share/sampo/${version:-latest}"
+        # Out of the project, whose toolchain file and settings are not for Sampo.
+        (
+          cd "$HOME"
+          if command -v npm; then
+            npm install --global --prefix "$prefix" "sampo${version:+@$version}"
+          else
+            cargo install sampo --locked --root "$prefix" ${version:+--version "$version"}
+          fi
+        )
+        export PATH="$prefix/bin:$PATH"
+      fi
+    - sampo ci $[[ inputs.command ]] --output sampo.env --create-release="$SAMPO_CREATE_RELEASE" --release-assets="$SAMPO_RELEASE_ASSETS" $[[ inputs.args ]]
+  artifacts:
+    reports:
+      # `released` and `published`, for the jobs of later stages.
+      dotenv: sampo.env

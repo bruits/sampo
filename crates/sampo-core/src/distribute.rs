@@ -147,7 +147,7 @@ pub(crate) fn distribute_from(
     if releases.is_empty() {
         if candidates.is_empty() {
             println!(
-                "No release to distribute: HEAD carries no tag. If this commit was released, fetch its tags, e.g. with fetch-depth: 0 or fetch-tags: true on actions/checkout."
+                "No release to distribute: HEAD carries no tag. If this commit was released, fetch its tags, e.g. with fetch-depth: 0 or fetch-tags: true on actions/checkout, or GIT_DEPTH: 0 in GitLab CI."
             );
         } else {
             println!(

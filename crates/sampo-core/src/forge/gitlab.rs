@@ -4,7 +4,7 @@ use super::client::{
     Asset, ChangeRequest, ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
     ReleaseState, Repository, checked_sha256, with_query,
 };
-use crate::errors::Result;
+use crate::errors::{Result, SampoError};
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -247,6 +247,16 @@ fn package_digests(
     Ok(digests)
 }
 
+pub(super) fn check_merge_request_token(client: &ForgeClient) -> Result<()> {
+    if client.has_job_token() {
+        return Err(client.error(
+            "open the merge request",
+            "GitLab's CI_JOB_TOKEN cannot write merge requests. Set GITLAB_TOKEN to a project, group, or personal access token with the api and write_repository scopes",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_merge_request(
     client: &ForgeClient,
     head: &str,
@@ -254,12 +264,7 @@ pub(super) fn ensure_merge_request(
     title: &str,
     body: &str,
 ) -> Result<ChangeRequest> {
-    if client.has_job_token() {
-        return Err(client.error(
-            "open the merge request",
-            "GitLab's CI_JOB_TOKEN cannot write merge requests. Set GITLAB_TOKEN to a project, group, or personal access token with the api scope",
-        ));
-    }
+    check_merge_request_token(client)?;
 
     let merge_requests = project_url(client, &["merge_requests"])?;
     let open = with_query(
@@ -436,7 +441,22 @@ fn package_name(tag: &str) -> String {
 }
 
 pub(super) fn repository(client: &ForgeClient) -> Result<Repository> {
-    let project: Project = client.json(project_url(client, &[])?, "read the repository")?;
+    const ACTION: &str = "read the repository";
+
+    let request = client.request(Method::GET, project_url(client, &[])?, ACTION)?;
+    let response = client.answer(request, ACTION)?;
+    let is_refused = matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    );
+    let project: Project = client.parsed(response, ACTION).map_err(|error| match error {
+        SampoError::Forge(message) if is_refused && client.has_job_token() => {
+            SampoError::Forge(format!(
+                "{message}. GitLab's CI_JOB_TOKEN cannot read the project: set GITLAB_TOKEN to an access token that can."
+            ))
+        }
+        error => error,
+    })?;
     Ok(Repository {
         web_url: project.web_url,
         description: project.description,

@@ -112,6 +112,38 @@ fn test_default_command_is_auto() {
     );
 }
 
+/// `actions/checkout` makes a shallow clone by default. `sampo ci` refuses it, but not the action,
+/// whose users may rely on it.
+#[test]
+fn test_shallow_checkout_is_accepted() {
+    let source = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&source);
+    git(
+        source.path(),
+        &["commit", "--quiet", "--allow-empty", "--message", "later"],
+    );
+    let ws = TestWorkspace::new();
+    let source = format!("file://{}", source.path().display());
+    git(
+        ws.path(),
+        &["clone", "--quiet", "--depth", "1", &source, "."],
+    );
+
+    let env_vars = FxHashMap::from_iter([
+        (
+            "GITHUB_WORKSPACE".to_string(),
+            ws.path().to_string_lossy().to_string(),
+        ),
+        ("INPUT_COMMAND".to_string(), "release".to_string()),
+        ("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string()),
+    ]);
+    assert_success(&run_action(&[], &env_vars, ws.path()));
+    assert!(!ws.exists(".sampo/changesets/add-feature.md"));
+}
+
 #[test]
 fn test_release_updates_versions_and_outputs() {
     let ws = TestWorkspace::new();
@@ -1262,6 +1294,28 @@ fn test_auto_opens_the_release_pr_on_each_forge() {
         assert!(open.starts_with("POST /repos/owner/repo/pulls {"), "{open}");
         let outputs = parse_outputs(&job.origin.path().join("output"));
         assert_eq!(outputs.get("released").map(String::as_str), Some("true"));
+    }
+}
+
+/// `sampo ci` leaves them out, but not the action, whose users may rely on it.
+#[test]
+fn test_auto_commits_the_files_untracked_before_it() {
+    let ws = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&ws);
+    let generated = ["docs/generated/été 1.md", "schema.json"];
+    for path in generated {
+        ws.write_file(path, "generated before");
+    }
+
+    let job = forge_job(&ws, "GITHUB_ACTIONS", &[("INPUT_COMMAND", "auto")]);
+
+    assert_success(&job.output);
+    let changed = changed_files(job.origin.path(), "release/main");
+    for path in generated.into_iter().chain(["crates/foo/CHANGELOG.md"]) {
+        assert!(changed.contains(&path.to_string()), "{changed:?}");
     }
 }
 
