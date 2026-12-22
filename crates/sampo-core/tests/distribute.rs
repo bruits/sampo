@@ -634,10 +634,7 @@ fn names_what_to_set_when_nothing_tells_the_forge() {
         .unwrap_err()
         .to_string();
 
-    assert!(
-        error.contains("set kind, url, and repository under [forge]"),
-        "{error}"
-    );
+    assert!(error.contains("set kind under [forge]"), "{error}");
 }
 
 #[test]

@@ -6,16 +6,18 @@ use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url, header, redirect};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+pub(super) const READ_RETRIES: usize = 2;
 
 /// An archive takes longer than an API answer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -117,6 +119,16 @@ pub struct ChangeRequestDetails {
     pub from_fork: bool,
 }
 
+/// What [`ForgeClient::file_at`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileText {
+    Text(String),
+    /// Longer than the caller takes.
+    TooLong,
+    /// Such as a submodule.
+    NotAFile,
+}
+
 /// What [`ForgeClient::upsert_comment`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentOutcome {
@@ -124,6 +136,13 @@ pub enum CommentOutcome {
     Updated,
     /// The comment already said the same.
     Unchanged,
+}
+
+/// An approval of a change request by the account of the token, which still stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    /// The review that gives it. GitLab has none.
+    pub review: Option<u64>,
 }
 
 /// A file a change request adds or moves.
@@ -149,6 +168,8 @@ pub struct ForgeClient {
     forge: Forge,
     token: Option<Token>,
     repository: OnceLock<Repository>,
+    /// The login of the account the token acts as.
+    account: OnceLock<String>,
     /// Set once the API has let a request time out.
     timed_out: OnceLock<()>,
 }
@@ -160,8 +181,15 @@ impl ForgeClient {
             forge,
             token,
             repository: OnceLock::new(),
+            account: OnceLock::new(),
             timed_out: OnceLock::new(),
         }
+    }
+
+    /// Says which account the token acts as, instead of asking the forge.
+    pub fn acting_as(mut self, login: &str) -> Self {
+        self.account = OnceLock::from(login.to_string());
+        self
     }
 
     /// The client of the repository checked out at `root`, with the token of the environment, or
@@ -265,13 +293,13 @@ impl ForgeClient {
             .collect())
     }
 
-    /// The text of the file at `path` in `commit`. The commit can be the head of a fork's change
-    /// request, which its forge also keeps in the repository the request goes to.
-    pub fn file_at(&self, path: &str, commit: &str) -> Result<String> {
+    /// The text of the file at `path` in `commit`, of at most `max_bytes`. The commit can be the head
+    /// of a fork's change request, which its forge also keeps in the repository the request goes to.
+    pub fn file_at(&self, path: &str, commit: &str, max_bytes: usize) -> Result<FileText> {
         match self.forge.kind {
-            ForgeKind::GitLab => gitlab::file_at(self, path, commit),
+            ForgeKind::GitLab => gitlab::file_at(self, path, commit, max_bytes),
             ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
-                rest::file_at(self, path, commit)
+                rest::file_at(self, path, commit, max_bytes)
             }
         }
     }
@@ -306,7 +334,7 @@ impl ForgeClient {
             let account = self.account()?;
             marked
                 .into_iter()
-                .find(|comment| comment.author.as_ref() == Some(&account))
+                .find(|comment| comment.author.as_deref() == Some(account))
         };
 
         let id = match ours {
@@ -324,14 +352,66 @@ impl ForgeClient {
         })
     }
 
-    /// The login of the account the token acts as.
-    fn account(&self) -> Result<String> {
+    /// The approval the account of the token gave a change request, unless it was taken back or is
+    /// outdated: Forgejo and Gitea can stop counting one once there are new commits.
+    pub fn own_approval(&self, number: u64) -> Result<Option<Approval>> {
         match self.forge.kind {
-            // `GET /user` refuses the token of a GitHub Actions job.
-            ForgeKind::GitHub => github::viewer(self),
-            ForgeKind::GitLab => gitlab::account(self),
-            ForgeKind::Forgejo | ForgeKind::Gitea => rest::account(self),
+            ForgeKind::GitLab => gitlab::own_approval(self, number),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                let approvals = rest::own_approvals(self, number)?;
+                let current = approvals.iter().rfind(|review| !review.stale);
+                Ok(current.map(|review| Approval {
+                    review: Some(review.id),
+                }))
+            }
         }
+    }
+
+    /// Whether an approval by the account of the token would count. GitHub does not tell, so there
+    /// it is always true.
+    pub fn can_approve(&self, number: u64) -> Result<bool> {
+        match self.forge.kind {
+            ForgeKind::GitHub => Ok(true),
+            ForgeKind::GitLab => gitlab::can_approve(self, number),
+            ForgeKind::Forgejo | ForgeKind::Gitea => rest::can_approve(self, number),
+        }
+    }
+
+    /// Approves a change request, of which `commit` is the last one the caller has read. GitLab
+    /// refuses when there is a newer one. Forgejo and Gitea mark the approval as outdated if the push
+    /// changed the diff, Forgejo a few seconds later. They dismiss the one the account gave before.
+    pub fn approve(&self, number: u64, commit: &str) -> Result<Approval> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::approve(self, number, commit),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::approve(self, number, commit)
+            }
+        }
+    }
+
+    /// Takes back every approval the account of the token gave a change request. Only GitHub keeps
+    /// the `reason`.
+    pub fn withdraw_approval(&self, number: u64, reason: &str) -> Result<()> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::withdraw_approval(self, number),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::withdraw_approvals(self, number, reason)
+            }
+        }
+    }
+
+    /// The login of the account the token acts as. Asked once per client.
+    pub(super) fn account(&self) -> Result<&str> {
+        if let Some(account) = self.account.get() {
+            return Ok(account);
+        }
+        let account = match self.forge.kind {
+            // `GET /user` refuses the token of a GitHub Actions job.
+            ForgeKind::GitHub => github::viewer(self)?,
+            ForgeKind::GitLab => gitlab::account(self)?,
+            ForgeKind::Forgejo | ForgeKind::Gitea => rest::account(self)?,
+        };
+        Ok(self.account.get_or_init(|| account))
     }
 
     /// Brings the release of a tag to its published state with every asset attached, whatever an
@@ -505,6 +585,7 @@ impl ForgeClient {
             forge: self.forge.clone(),
             token: None,
             repository: OnceLock::new(),
+            account: OnceLock::new(),
             timed_out: self.timed_out.clone(),
         }
     }
@@ -562,6 +643,39 @@ impl ForgeClient {
         self.parsed(self.get(url, action)?, action)
     }
 
+    /// The file that the API gives at `url`. The rest of an answer that is too long stays unread.
+    pub(super) fn file(&self, url: Url, action: &str, max_bytes: usize) -> Result<FileText> {
+        #[derive(Deserialize)]
+        struct FileAnswer {
+            content: Option<String>,
+        }
+
+        // Base64 on several lines, and what the API says of the file.
+        let longest = max_bytes
+            .saturating_add(max_bytes / 2)
+            .saturating_add(64 * 1024);
+        let unreadable =
+            |cause: &dyn fmt::Display| self.error(action, format!("unexpected response: {cause}"));
+        let mut answer = Vec::new();
+        self.successful(self.get(url, action)?, action)?
+            .take(longest as u64)
+            .read_to_end(&mut answer)
+            .map_err(|e| unreadable(&e))?;
+        if answer.len() >= longest {
+            return Ok(FileText::TooLong);
+        }
+        let file: FileAnswer = serde_json::from_slice(&answer).map_err(|e| unreadable(&e))?;
+        let Some(content) = file.content else {
+            return Ok(FileText::NotAFile);
+        };
+        let text = decoded_text(&content).map_err(|e| self.error(action, e))?;
+        Ok(if text.len() > max_bytes {
+            FileText::TooLong
+        } else {
+            FileText::Text(text)
+        })
+    }
+
     /// Like [`Self::json`], with any status of `absent` read as "there is none".
     pub(super) fn json_unless<T: DeserializeOwned>(
         &self,
@@ -607,7 +721,19 @@ impl ForgeClient {
         Err(self.error(action, "the list is too long to read"))
     }
 
+    /// Reads `url`, again when the forge has a passing trouble. Writes are never sent twice, which
+    /// could leave two comments.
     fn get(&self, url: Url, action: &str) -> Result<Response> {
+        for _ in 0..READ_RETRIES {
+            let answer = self.answer(self.request(Method::GET, url.clone(), action)?, action);
+            let is_final = match &answer {
+                Ok(response) => !response.status().is_server_error(),
+                Err(_) => self.timed_out.get().is_some(),
+            };
+            if is_final {
+                return answer;
+            }
+        }
         self.answer(self.request(Method::GET, url, action)?, action)
     }
 
@@ -690,7 +816,7 @@ impl ForgeClient {
             })
     }
 
-    fn successful(&self, response: Response, action: &str) -> Result<Response> {
+    pub(super) fn successful(&self, response: Response, action: &str) -> Result<Response> {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -757,7 +883,7 @@ fn is_same_text(stored: &str, sent: &str) -> bool {
 }
 
 /// The text of a file the API gives in base64, on several lines on some forges.
-pub(super) fn decoded_text(content: &str) -> std::result::Result<String, base64::DecodeError> {
+fn decoded_text(content: &str) -> std::result::Result<String, base64::DecodeError> {
     let encoded: String = content.split_ascii_whitespace().collect();
     let bytes = BASE64_STANDARD.decode(encoded)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())

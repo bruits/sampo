@@ -42,9 +42,9 @@ pub use filters::{
     wildcard_match,
 };
 pub use forge::{
-    Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, Forge, ForgeClient,
-    ForgeKind, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
-    Token, TreeEntry, TreeSource,
+    Approval, Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, FileText,
+    Forge, ForgeClient, ForgeKind, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
+    ReleaseState, Repository, Token, TreeEntry, TreeSource,
 };
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;

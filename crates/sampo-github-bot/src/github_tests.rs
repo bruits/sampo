@@ -1,13 +1,14 @@
 //! What the GitHub App does on GitHub, from a webhook to the requests it makes.
 
+use crate::github_app::GitHubApp;
+use crate::instance_tests::Log;
 use crate::stand_in::{StandIn, base64, not_found, ok};
-use crate::{AppState, router};
+use crate::webhook::{Webhook, router};
 use axum::http::StatusCode;
 use hmac::{Hmac, KeyInit, Mac};
-use jsonwebtoken::EncodingKey;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::time::Duration;
 
 const SECRET: &str = "webhook key";
 const BOT: &str = "sampo-s-bot[bot]";
@@ -68,6 +69,8 @@ struct Pull {
     comments: Vec<(u64, &'static str, String)>,
     /// As (id, author, state).
     reviews: Vec<(u64, &'static str, &'static str)>,
+    from_fork: bool,
+    refuses_reviews: bool,
 }
 
 fn account(login: &str) -> Value {
@@ -114,11 +117,14 @@ fn review(id: u64, author: &str, state: &str) -> Value {
 impl Pull {
     /// The pull request as GitHub describes it, in its API and in a webhook.
     fn json(&self) -> Value {
+        let head = if self.from_fork {
+            "ann/repo"
+        } else {
+            "owner/repo"
+        };
         json!({
             "number": 7, "body": self.body,
-            "head": {
-                "ref": self.branch, "sha": "c0ffee", "repo": { "full_name": "owner/repo" },
-            },
+            "head": { "ref": self.branch, "sha": "c0ffee", "repo": { "full_name": head } },
             "base": { "ref": "main", "repo": { "full_name": "owner/repo" } },
         })
     }
@@ -189,6 +195,10 @@ impl Pull {
                     "POST /app/installations/42/access_tokens" => {
                         ("201 Created", r#"{"token":"secret-of-42"}"#.into())
                     }
+                    "POST /repos/owner/repo/pulls/7/reviews" if self.refuses_reviews => (
+                        "403 Forbidden",
+                        r#"{"message":"Resource not accessible by integration"}"#.into(),
+                    ),
                     "POST /repos/owner/repo/pulls/7/reviews" => {
                         ok(review(7, BOT, "APPROVED").to_string())
                     }
@@ -209,7 +219,7 @@ impl Pull {
     }
 }
 
-fn signature(secret: &str, body: &str) -> String {
+pub fn signature(secret: &str, body: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(body.as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -224,30 +234,53 @@ async fn deliver(
     secret: &str,
     payload: &Value,
 ) -> (StatusCode, String) {
-    let app = router(AppState {
-        webhook_secret: Arc::new(SECRET.into()),
-        app_id: 1,
-        private_key: Arc::new(
-            EncodingKey::from_rsa_pem(include_bytes!("test_app_key.pem")).unwrap(),
-        ),
-        api_url: github.url.as_str().into(),
-    });
+    let app = GitHubApp::new("1", include_str!("test_app_key.pem"))
+        .unwrap()
+        .with_api_url(&github.url);
+    let body = payload.to_string();
+    let headers = [
+        ("X-GitHub-Event", event),
+        ("X-Hub-Signature-256", &signature(secret, &body)),
+    ];
+    send(Webhook::github(SECRET.into(), app), &headers, &body).await
+}
+
+/// Sends `body` to the route of `webhook`, and returns the answer.
+pub async fn send(webhook: Webhook, headers: &[(&str, &str)], body: &str) -> (StatusCode, String) {
+    let mut answers = send_together(webhook, headers, body, 1).await;
+    answers.remove(0)
+}
+
+/// Like [`send`], `times` at once.
+pub async fn send_together(
+    webhook: Webhook,
+    headers: &[(&str, &str)],
+    body: &str,
+    times: usize,
+) -> Vec<(StatusCode, String)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/webhook", listener.local_addr().unwrap());
+    let url = format!(
+        "http://{}{}",
+        listener.local_addr().unwrap(),
+        webhook.path()
+    );
+    let app = router(vec![webhook]);
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
 
-    let body = payload.to_string();
-    let answer = reqwest::Client::new()
-        .post(url)
-        .header("X-GitHub-Event", event)
-        .header("X-Hub-Signature-256", signature(secret, &body))
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    let answer = (answer.status(), answer.text().await.unwrap());
+    let request = reqwest::Client::new().post(url).body(body.to_string());
+    let request = headers.iter().fold(request, |request, (name, value)| {
+        request.header(*name, *value)
+    });
+    let sent: Vec<_> = (0..times)
+        .map(|_| tokio::spawn(request.try_clone().unwrap().send()))
+        .collect();
+    let mut answers = Vec::new();
+    for answer in sent {
+        let answer = answer.await.unwrap().unwrap();
+        answers.push((answer.status(), answer.text().await.unwrap()));
+    }
     server.abort();
-    answer
+    answers
 }
 
 /// The requests that write to the pull request, with their bodies. GitHub documents `PATCH` to
@@ -264,7 +297,7 @@ fn writes(github: &StandIn) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Every request, without its query.
+/// Every request, without its query. A list that is not empty is read until a page adds nothing.
 fn calls(github: &StandIn) -> Vec<String> {
     let calls = github.calls().into_iter();
     calls
@@ -338,7 +371,9 @@ async fn a_pull_request_without_a_changeset_gets_a_comment() {
             [
                 "GET installation",
                 "POST /app/installations/42/access_tokens",
+                "GET pulls/7",
                 "GET pulls/7/files",
+                "GET pulls/7/reviews",
                 "GET issues/7/comments",
                 "POST issues/7/comments",
             ]
@@ -365,12 +400,36 @@ async fn a_pull_request_with_a_changeset_is_approved() {
         [
             "GET installation",
             "POST /app/installations/42/access_tokens",
+            "GET pulls/7",
             "GET pulls/7/files",
-            "GET issues/7/comments",
+            "GET pulls/7/files",
+            "GET contents/.sampo/changesets/first.md",
+            "GET pulls/7/reviews",
             "POST pulls/7/reviews",
+            "GET issues/7/comments",
             "POST issues/7/comments",
         ]
     );
+}
+
+#[tokio::test]
+async fn the_configuration_a_pull_request_brings_is_never_read() {
+    let without = Pull {
+        added: vec![VALID],
+        ..Pull::default()
+    };
+    let expected = written(without.clone(), "opened").await;
+    let calls = &expected.1;
+    assert!(!calls.iter().any(|call| call.contains("config.toml")));
+    for config in [
+        "[github]\nrepository = \"mallory/repo\"\n",
+        "[github]\n",
+        "[forge]\nkind = \"gitea\"\nurl = \"https://git.example.com\"\nrepository = \"mallory/repo\"\n",
+    ] {
+        let mut pull = without.clone();
+        pull.added.push((".sampo/config.toml", config));
+        assert_eq!(written(pull, "opened").await, expected, "{config}");
+    }
 }
 
 #[tokio::test]
@@ -425,7 +484,14 @@ async fn a_release_pull_request_is_left_alone() {
             )
         );
         assert_eq!(writes(&github), []);
-        assert_eq!(calls(&github), [""; 0]);
+        assert_eq!(
+            calls(&github),
+            [
+                "GET installation",
+                "POST /app/installations/42/access_tokens",
+                "GET pulls/7",
+            ]
+        );
     }
 }
 
@@ -450,10 +516,15 @@ async fn a_new_push_keeps_the_approval_and_updates_the_comment() {
         [
             "GET installation",
             "POST /app/installations/42/access_tokens",
+            "GET pulls/7",
             "GET pulls/7/files",
+            "GET pulls/7/files",
+            "GET contents/.sampo/changesets/first.md",
+            "GET pulls/7/reviews",
+            "GET pulls/7/reviews",
             "GET issues/7/comments",
-            "GET pulls/7/reviews/7",
-            "POST issues/comments/5",
+            "GET issues/7/comments",
+            "PATCH issues/comments/5",
         ]
     );
 }
@@ -496,11 +567,14 @@ async fn a_removed_changeset_takes_the_approval_back() {
         [
             "GET installation",
             "POST /app/installations/42/access_tokens",
+            "GET pulls/7",
             "GET pulls/7/files",
-            "GET issues/7/comments",
-            "GET pulls/7/reviews/7",
+            "GET pulls/7/reviews",
+            "GET pulls/7/reviews",
             "PUT pulls/7/reviews/7/dismissals",
-            "POST issues/comments/5",
+            "GET issues/7/comments",
+            "GET issues/7/comments",
+            "PATCH issues/comments/5",
         ]
     );
 }
@@ -550,4 +624,99 @@ async fn what_is_not_a_change_to_a_pull_request_asks_nothing_of_github() {
         assert_eq!(answer, (status, text.into()));
     }
     assert!(github.requests().is_empty());
+}
+
+/// GitHub refuses a comment over 65,536 characters.
+#[tokio::test]
+async fn a_comment_github_would_refuse_is_cut() {
+    let entries: String = (0..2300).map(|n| format!("cargo/p{n}: minor\n")).collect();
+    let changeset = format!("---\n{entries}---\n\n{}\n", "a".repeat(20_000));
+    let pull = Pull {
+        added: vec![(VALID.0, String::leak(changeset))],
+        from_fork: true,
+        ..Pull::default()
+    };
+    let (writes, _) = written(pull, "opened").await;
+    assert_eq!(writes[0], approve());
+    let comment: Value = serde_json::from_str(&writes[1].1).unwrap();
+    let comment = comment["body"].as_str().unwrap();
+    assert!(comment.len() < 65_536, "{}", comment.len());
+    let end =
+        "\nThis comment is too long to show everything. Left out: the changes of 2300 packages.\n";
+    assert!(comment.ends_with(&format!("{end}{}", approved_at("c0ffee"))));
+}
+
+/// A fork can name its branch as it likes, and copy the text of a release PR.
+#[tokio::test]
+async fn a_fork_opens_no_release_pull_request() {
+    let pull = Pull {
+        branch: "release/sampo",
+        body: Some("Sampo GitHub Action"),
+        from_fork: true,
+        ..Pull::default()
+    };
+    let (writes, _) = written(pull, "opened").await;
+    assert_eq!(
+        writes,
+        [create_comment(&format!("{MISSING}{NOT_APPROVED}"))]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_approval_leaves_the_comment_and_is_reported() {
+    let pull = Pull {
+        added: vec![VALID],
+        refuses_reviews: true,
+        ..Pull::default()
+    };
+    let payload = pull.payload("opened");
+    let github = pull.serve();
+    let answer = deliver(&github, "pull_request", SECRET, &payload).await;
+    assert_eq!(
+        answer,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to submit review".into()
+        )
+    );
+    assert_eq!(
+        writes(&github),
+        [
+            approve(),
+            create_comment(&format!("{PRESENT}{NOT_APPROVED}"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_check_is_logged_when_github_no_longer_waits() {
+    const REFUSAL: &str = "too slow for the caller";
+    let log = Log::start();
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let github = StandIn::serve_writes(move |_, request, _| match request {
+        "GET /repos/owner/repo/installation" => ok(r#"{"id":42,"app_slug":"sampo-s-bot"}"#),
+        "POST /app/installations/42/access_tokens" => ok(r#"{"token":"secret"}"#),
+        _ => {
+            called.send(()).unwrap();
+            let _ = released.recv();
+            ("403 Forbidden", REFUSAL.into())
+        }
+    });
+    let payload = Pull::default().payload("opened");
+    let caller = tokio::spawn(async move {
+        deliver(&github, "pull_request", SECRET, &payload).await;
+    });
+    calls.recv().await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    drop(release);
+
+    for _ in 0..1000 {
+        if log.text().contains(REFUSAL) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nothing was logged");
 }

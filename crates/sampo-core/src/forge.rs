@@ -18,8 +18,8 @@ use std::str::FromStr;
 use std::sync::Once;
 
 pub use client::{
-    Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, ForgeClient, Release,
-    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
+    Approval, Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, FileText,
+    ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
 };
 pub use github::{TreeEntry, TreeSource};
 pub(crate) use rest::is_agit_branch;
@@ -76,7 +76,7 @@ impl ForgeKind {
     }
 
     /// The public instance `url` leads to, if any: what it runs, and its one address.
-    pub(crate) fn of_public_url(url: &str) -> Option<(Self, String)> {
+    fn of_public_url(url: &str) -> Option<(Self, String)> {
         let url = Url::parse(url).ok()?;
         let domain = url.host_str()?;
         Some((Self::of_domain(domain)?, format!("https://{domain}")))
@@ -228,6 +228,17 @@ pub struct Forge {
 }
 
 impl Forge {
+    /// A repository of the instance at `web_url`, which [`check_instance`] gives, or `None` when
+    /// `repository` is not a path on a forge.
+    pub fn new(kind: ForgeKind, web_url: &str, repository: &str) -> Option<Self> {
+        is_repository_path(repository).then(|| Self {
+            kind,
+            web_url: web_url.to_string(),
+            api_url: kind.api_url(web_url),
+            repository: repository.to_string(),
+        })
+    }
+
     /// The forge of the repository checked out at `root`, or `None` when nothing names one. Warns
     /// on stderr, once per process, when a deprecated setting names it.
     pub fn resolve(root: &Path, config: &Config) -> Option<Self> {
@@ -612,7 +623,7 @@ fn server_url_set_by_hand(env: &dyn Fn(&str) -> Option<String>) -> Option<String
         .filter(|_| matches!(ForgeKind::of_ci(env), None | Some(ForgeKind::GitLab)))
 }
 
-fn origin_url(root: &Path) -> Option<String> {
+pub(crate) fn origin_url(root: &Path) -> Option<String> {
     let output = Command::new("git")
         .current_dir(root)
         .args(["remote", "get-url", "origin"])
@@ -624,7 +635,7 @@ fn origin_url(root: &Path) -> Option<String> {
 
 /// The web address of an instance in one spelling, whatever the case, default port, or trailing
 /// slash it is written with, so that two can be compared.
-pub(crate) fn normalize_url(url: &str) -> Option<String> {
+fn normalize_url(url: &str) -> Option<String> {
     let url = Url::parse(url).ok()?;
     (matches!(url.scheme(), "https" | "http")
         && url.username().is_empty()
@@ -634,10 +645,98 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
     .then(|| url.as_str().trim_end_matches('/').to_string())
 }
 
+/// What the instance at `url` runs, and its address in one spelling. `kind` is what the user says it
+/// runs, which only the public instances do without. The error completes the name of the setting.
+pub fn check_instance(url: &str, kind: Option<ForgeKind>) -> Result<(ForgeKind, String), String> {
+    // The value may hold a password.
+    let web_url = normalize_url(url)
+        .ok_or("it is not the web address of an instance, such as https://git.example.com")?;
+    match (ForgeKind::of_public_url(&web_url), kind) {
+        (Some((_, address)), _) if address != web_url => {
+            Err(format!("'{web_url}' must be {address}"))
+        }
+        (Some((public, _)), Some(named)) if public != named => {
+            Err(format!("{web_url} runs {public}, not {named}"))
+        }
+        _ if ["/api/v1", "/api/v3", "/api/v4"]
+            .iter()
+            .any(|path| web_url.ends_with(path)) =>
+        {
+            Err(format!(
+                "'{web_url}' is the address of the API. Give the one of the instance, without /api"
+            ))
+        }
+        (Some((kind, _)), _) | (None, Some(kind)) => Ok((kind, web_url)),
+        (None, None) => Err(format!(
+            "'{web_url}' needs a kind (one of: {})",
+            ForgeKind::NAMES
+        )),
+    }
+}
+
+/// Fails when the `url` of `section` is the page of the repository, from its `repository` or from
+/// the `origin` remote. An instance can be served under a path, so nothing else tells them apart.
+/// The error completes the name of the setting.
+pub(crate) fn check_is_not_repository(
+    section: &ForgeConfig,
+    remote: Option<&str>,
+) -> Result<(), String> {
+    let Some((web_url, url)) = section
+        .url
+        .as_ref()
+        .and_then(|web_url| Some((web_url, Url::parse(web_url).ok()?)))
+    else {
+        return Ok(());
+    };
+    let page = url.path().trim_end_matches('/');
+    let page = page.strip_suffix(".git").unwrap_or(page);
+    // Forges ignore the case of these paths.
+    let root_of = |repository: &str| {
+        let suffix = format!("/{repository}").to_ascii_lowercase();
+        let root = page.to_ascii_lowercase().strip_suffix(&suffix)?.len();
+        Some(format!(
+            "{}{}",
+            url.origin().ascii_serialization(),
+            &page[..root]
+        ))
+    };
+    let given = |instance: &str| {
+        Err(format!(
+            "'{web_url}' is the address of the repository. Give the one of the instance{instance}"
+        ))
+    };
+
+    if let Some(root) = section.repository.as_deref().and_then(root_of) {
+        return given(&format!(": {root}"));
+    }
+    let Some(remote) = remote.and_then(Remote::parse).filter(|remote| {
+        url.host_str() == Some(&remote.domain) && is_repository_path(&remote.path)
+    }) else {
+        return Ok(());
+    };
+    if !remote.from_web_root {
+        return root_of(&remote.path).map_or(Ok(()), |root| given(&format!(": {root}")));
+    }
+    if !page
+        .trim_start_matches('/')
+        .eq_ignore_ascii_case(&remote.path)
+    {
+        return Ok(());
+    }
+    // The path of the instance comes first there. A GitLab project can be in subgroups, so a long
+    // path does not say where the instance ends.
+    let names: Vec<&str> = remote.path.rsplitn(3, '/').collect();
+    if section.kind == Some(ForgeKind::GitLab) && names.len() > 2 {
+        return given(", without the path of the repository");
+    }
+    let root = root_of(&format!("{}/{}", names[1], names[0])).unwrap_or_default();
+    given(&format!(": {root}"))
+}
+
 pub(crate) fn is_repository_path(path: &str) -> bool {
     path.contains('/')
         && path.split('/').all(|part| {
-            !part.is_empty()
+            !matches!(part, "" | "." | "..")
                 && part
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
@@ -858,6 +957,182 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(resolve(detected(), &[], Some(remote)), expected, "{remote}");
+        }
+    }
+
+    #[test]
+    fn the_page_of_the_repository_is_not_an_instance() {
+        let root = |address: &str| Some(format!(": {address}"));
+        let https = "https://example.com/owner/repo.git";
+        let under_a_path = "https://example.com/git/owner/repo.git";
+        let ssh = "git@example.com:owner/repo.git";
+        let subgroup = "https://example.com/group/sub/project.git";
+        let unknown = Some(", without the path of the repository".to_string());
+        use ForgeKind::{Forgejo, GitLab};
+        for (kind, url, repository, remote, expected) in [
+            // An instance, at the root or under a path.
+            (
+                Forgejo,
+                "https://example.com",
+                Some("owner/repo"),
+                Some(https),
+                None,
+            ),
+            (
+                Forgejo,
+                "https://example.com/git",
+                Some("owner/repo"),
+                Some(under_a_path),
+                None,
+            ),
+            (
+                Forgejo,
+                "https://example.com/git",
+                None,
+                Some(under_a_path),
+                None,
+            ),
+            (GitLab, "https://example.com/git/lab", None, Some(ssh), None),
+            (
+                Forgejo,
+                "https://example.com/my-owner/repo",
+                Some("owner/repo"),
+                None,
+                None,
+            ),
+            (
+                Forgejo,
+                "https://owner/repo",
+                Some("owner/repo"),
+                None,
+                None,
+            ),
+            (
+                Forgejo,
+                "https://other.com/owner/repo",
+                None,
+                Some(https),
+                None,
+            ),
+            // The page of the repository.
+            (
+                Forgejo,
+                "https://example.com/owner/repo",
+                Some("owner/repo"),
+                None,
+                root("https://example.com"),
+            ),
+            (
+                Forgejo,
+                "http://example.com:3000/git/Owner/repo.git",
+                Some("owner/repo"),
+                None,
+                root("http://example.com:3000/git"),
+            ),
+            (
+                GitLab,
+                "https://example.com/git/group/sub/project",
+                Some("group/sub/project"),
+                None,
+                root("https://example.com/git"),
+            ),
+            (
+                Forgejo,
+                "https://example.com/owner/repo",
+                None,
+                Some(https),
+                root("https://example.com"),
+            ),
+            // A fork whose changelogs link to the upstream.
+            (
+                Forgejo,
+                "https://example.com/owner/repo",
+                Some("upstream/repo"),
+                Some(https),
+                root("https://example.com"),
+            ),
+            (
+                Forgejo,
+                "https://example.com/git/owner/repo",
+                None,
+                Some(under_a_path),
+                root("https://example.com/git"),
+            ),
+            (
+                Forgejo,
+                "https://example.com/git/owner/repo",
+                None,
+                Some(ssh),
+                root("https://example.com/git"),
+            ),
+            (
+                GitLab,
+                "https://example.com/owner/repo",
+                None,
+                Some(https),
+                root("https://example.com"),
+            ),
+            (
+                GitLab,
+                "https://example.com/group/sub/project",
+                None,
+                Some(subgroup),
+                unknown,
+            ),
+        ] {
+            let section = ForgeConfig {
+                kind: Some(kind),
+                url: Some(url.into()),
+                repository: repository.map(str::to_string),
+            };
+            let expected = expected.map_or(Ok(()), |instance| {
+                Err(format!(
+                    "'{url}' is the address of the repository. Give the one of the instance{instance}"
+                ))
+            });
+            assert_eq!(check_is_not_repository(&section, remote), expected);
+        }
+    }
+
+    #[test]
+    fn a_repository_of_an_instance_is_a_path_on_it() {
+        for (kind, web_url, repository, api_url) in [
+            (
+                ForgeKind::GitHub,
+                "https://github.com",
+                "owner/repo",
+                "https://api.github.com",
+            ),
+            (
+                ForgeKind::GitLab,
+                "https://example.com/gitlab",
+                "group/subgroup/project",
+                "https://example.com/gitlab/api/v4",
+            ),
+            (
+                ForgeKind::Forgejo,
+                "https://codeberg.org",
+                "owner/repo",
+                "https://codeberg.org/api/v1",
+            ),
+        ] {
+            assert_eq!(
+                Forge::new(kind, web_url, repository),
+                forge(kind, web_url, api_url, repository)
+            );
+        }
+        for path in [
+            "",
+            "repo",
+            "owner/",
+            "/owner/repo",
+            "owner/..",
+            "./repo",
+            "owner/repo?a=b",
+            "https://example.com/owner/repo",
+        ] {
+            let forge = Forge::new(ForgeKind::Gitea, "https://gitea.com", path);
+            assert_eq!(forge, None, "{path}");
         }
     }
 

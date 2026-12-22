@@ -2,9 +2,9 @@
 
 use super::ForgeKind;
 use super::client::{
-    Asset, ChangeRequest, ChangeRequestDetails, Comment, ForgeClient, NewFile, Release,
-    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, checked_sha256,
-    decoded_text, with_query,
+    Approval, Asset, ChangeRequest, ChangeRequestDetails, Comment, FileText, ForgeClient, NewFile,
+    Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
+    checked_sha256, with_query,
 };
 use crate::errors::{Result, SampoError};
 use reqwest::{Method, StatusCode, Url};
@@ -108,12 +108,6 @@ struct ChangedFile {
     filename: String,
     previous_filename: Option<String>,
     status: String,
-}
-
-#[derive(Deserialize)]
-struct FileAnswer {
-    /// None for what is not a file, such as a submodule.
-    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -379,15 +373,15 @@ pub(super) fn added_files(client: &ForgeClient, number: u64) -> Result<Vec<NewFi
         .collect())
 }
 
-pub(super) fn file_at(client: &ForgeClient, path: &str, commit: &str) -> Result<String> {
-    let action = format!("read {path:?} at {commit}");
+pub(super) fn file_at(
+    client: &ForgeClient,
+    path: &str,
+    commit: &str,
+    max_bytes: usize,
+) -> Result<FileText> {
     let segments: Vec<&str> = ["contents"].into_iter().chain(path.split('/')).collect();
     let url = with_query(repository_url(client, &segments)?, &[("ref", commit)]);
-    let file: FileAnswer = client.json(url, &action)?;
-    let content = file
-        .content
-        .ok_or_else(|| client.error(&action, "it is not a file"))?;
-    decoded_text(&content).map_err(|e| client.error(&action, e))
+    client.file(url, &format!("read {path:?} at {commit}"), max_bytes)
 }
 
 pub(super) fn comments(client: &ForgeClient, number: u64) -> Result<Vec<Comment>> {
@@ -436,6 +430,116 @@ pub(super) fn write_comment(
             "comment on the pull request",
         )
         .map(drop)
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(super) struct Review {
+    pub(super) id: u64,
+    user: Option<Account>,
+    state: String,
+    /// On Forgejo and Gitea, where the state stays `APPROVED`. GitHub changes the state.
+    #[serde(default)]
+    dismissed: bool,
+    /// On Forgejo and Gitea, whether it is for older commits.
+    #[serde(default)]
+    pub(super) stale: bool,
+}
+
+/// The approvals by the account of the token that were not dismissed, oldest first.
+pub(super) fn own_approvals(client: &ForgeClient, number: u64) -> Result<Vec<Review>> {
+    let url = repository_url(client, &["pulls", &number.to_string(), "reviews"])?;
+    let mut reviews: Vec<Review> =
+        client.every_page(&url, "list the reviews of the pull request", None)?;
+    reviews.retain(|review| review.state == "APPROVED" && !review.dismissed);
+    if reviews.is_empty() {
+        return Ok(Vec::new());
+    }
+    let account = client.account()?;
+    Ok(reviews
+        .into_iter()
+        .filter(|review| {
+            let author = review.user.as_ref();
+            author.is_some_and(|author| author.login == account)
+        })
+        .collect())
+}
+
+/// On Forgejo and Gitea, anyone can approve, and it counts for an account that can write to the
+/// repository. No one can approve their own pull request.
+pub(super) fn can_approve(client: &ForgeClient, number: u64) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Rights {
+        /// Those of the account of the token.
+        permissions: Option<Permissions>,
+    }
+    #[derive(Deserialize)]
+    struct Permissions {
+        push: bool,
+    }
+    #[derive(Deserialize)]
+    struct Authored {
+        user: Option<Account>,
+    }
+
+    let action = "read what the account may do";
+    let rights: Rights = client.json(repository_url(client, &[])?, action)?;
+    if !rights.permissions.is_some_and(|rights| rights.push) {
+        return Ok(false);
+    }
+    let url = repository_url(client, &["pulls", &number.to_string()])?;
+    let pull: Authored = client.json(url, "read the pull request")?;
+    let account = client.account()?;
+    Ok(pull.user.is_none_or(|author| author.login != account))
+}
+
+pub(super) fn approve(client: &ForgeClient, number: u64, commit: &str) -> Result<Approval> {
+    #[derive(Deserialize)]
+    struct Review {
+        id: u64,
+    }
+
+    let payload = match client.forge().kind {
+        ForgeKind::GitHub => json!({ "event": "APPROVE" }),
+        _ => json!({ "event": "APPROVED", "commit_id": commit }),
+    };
+    let review: Review = client.write(
+        Method::POST,
+        repository_url(client, &["pulls", &number.to_string(), "reviews"])?,
+        &payload,
+        "approve the pull request",
+    )?;
+    Ok(Approval {
+        review: Some(review.id),
+    })
+}
+
+/// Every approval goes, those for older commits too.
+pub(super) fn withdraw_approvals(client: &ForgeClient, number: u64, reason: &str) -> Result<()> {
+    const ACTION: &str = "take back the approval of the pull request";
+
+    let number_segment = number.to_string();
+    for review in own_approvals(client, number)? {
+        let id = review.id.to_string();
+        let review = ["pulls", &number_segment, "reviews", &id];
+        let request = match client.forge().kind {
+            ForgeKind::GitHub => {
+                let url = repository_url(client, &[&review[..], &["dismissals"]].concat())?;
+                let request = client.request(Method::PUT, url, ACTION)?;
+                request.json(&json!({ "message": reason }))
+            }
+            // To dismiss a review takes an administrator there. Its author can delete it.
+            _ => client.request(Method::DELETE, repository_url(client, &review)?, ACTION)?,
+        };
+        let response = client.answer(request, ACTION)?;
+        // Someone else was faster.
+        if !matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            client.successful(response, ACTION)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn account(client: &ForgeClient) -> Result<String> {

@@ -1,16 +1,18 @@
 use super::git::{Checkout, output, rev_parse};
 use super::options::Options;
 use crate::Config;
-use crate::check::{ChangesetCheck, ChangesetFile, is_release_request};
+use crate::check::{
+    AddedChangesets, CHANGESETS_DIR, ChangesetFile, ReadLimit, added_changesets, is_changeset,
+    is_release_request,
+};
 use crate::errors::{Result, SampoError};
-use crate::forge::{CommentOutcome, ForgeClient, is_agit_branch};
+use crate::forge::{CommentOutcome, is_agit_branch};
 use crate::git::job_branch;
 use serde_json::Value;
 use std::path::Path;
 
-/// Not the GitHub App's, so that a repository which has both gets a comment from each.
+/// Not the bot's, so that a repository which has both gets a comment from each.
 const COMMENT_MARKER: &str = "<!-- sampo-ci:changeset-check -->";
-const CHANGESETS_DIR: &str = ".sampo/changesets/";
 
 /// Says which changesets a change request adds, in the log and in a comment on it.
 ///
@@ -40,14 +42,16 @@ fn run_check(mut checkout: Checkout, options: &Options, config: &Config) -> Resu
         .or(ci.number)
         .map(|number| {
             let client = checkout.client_to("read the PR on")?;
-            let request = read_from_forge(&client, number, &directory)?;
-            Ok((request, client, number))
+            let details = client.change_request(number)?;
+            let changesets =
+                added_changesets(&client, number, &details, &directory, ReadLimit::NONE)?;
+            Ok((changesets, client, number))
         })
         .transpose();
     // The checkout is the target branch, or may not be the PR the option names.
     let only_on_forge = ci.is_on_target || options.pull_request.is_some();
-    let (request, commentable) = match from_forge {
-        Ok(Some((request, client, number))) => (request, Some((client, number))),
+    let (changesets, commentable) = match from_forge {
+        Ok(Some((changesets, client, number))) => (changesets, Some((client, number))),
         Ok(None) => (read_from_git(&checkout, &ci, config, &directory)?, None),
         Err(error) if only_on_forge => return Err(error),
         Err(error) => {
@@ -57,11 +61,11 @@ fn run_check(mut checkout: Checkout, options: &Options, config: &Config) -> Resu
         }
     };
 
-    if request.is_release {
+    let Some(changesets) = changesets else {
         println!("This is a release PR, which adds no changeset.");
         return Ok(());
-    }
-    let check = ChangesetCheck::new(&request.files, &config.changesets_tags);
+    };
+    let check = changesets.check(&config.changesets_tags);
     // A malformed one fails the job in any case.
     let can_be_ignored = !options.require_changeset && check.issues.is_empty();
     let text = check.comment(can_be_ignored);
@@ -104,49 +108,20 @@ fn run_check(mut checkout: Checkout, options: &Options, config: &Config) -> Resu
     Ok(())
 }
 
-/// What the check needs to know of a change request.
-struct Request {
-    is_release: bool,
-    files: Vec<ChangesetFile>,
-}
-
-fn read_from_forge(client: &ForgeClient, number: u64, directory: &str) -> Result<Request> {
-    let details = client.change_request(number)?;
-    // Sampo pushes the release branch to the repository itself. A fork can take its name, or copy
-    // its text, to get past the check.
-    let is_release = !details.from_fork && is_release_request(&details.head_branch, &details.body);
-    let mut files = Vec::new();
-    if !is_release {
-        for path in client.added_files(number, directory)? {
-            if is_changeset(&path, directory) {
-                let content = client.file_at(&path, &details.head_commit)?;
-                // Both end up in the log and the comment.
-                files.push(ChangesetFile {
-                    path: client.redacted(&path),
-                    content: client.redacted(&content),
-                });
-            }
-        }
-    }
-    Ok(Request { is_release, files })
-}
-
+/// Like [`added_changesets`], for a pipeline that has only its checkout to go by.
 fn read_from_git(
     checkout: &Checkout,
     ci: &CiRequest,
     config: &Config,
     directory: &str,
-) -> Result<Request> {
+) -> Result<Option<AddedChangesets>> {
     // Without a change request, the branch of the job is all there is to go by.
     let head_branch = match &ci.head_branch {
         None if ci.number.is_none() => job_branch(),
         branch => branch.clone(),
     };
     if !ci.from_fork && is_release_request(&head_branch.unwrap_or_default(), &ci.body) {
-        return Ok(Request {
-            is_release: true,
-            files: Vec::new(),
-        });
+        return Ok(None);
     }
 
     let root = checkout.root;
@@ -198,10 +173,7 @@ fn read_from_git(
             })
         })
         .collect::<Result<_>>()?;
-    Ok(Request {
-        is_release: false,
-        files,
-    })
+    Ok(Some(AddedChangesets { files, unread: 0 }))
 }
 
 /// The commit `head` started from on the branch `target`, which a CI often only has as a
@@ -224,12 +196,6 @@ fn changesets_directory(root: &Path) -> Result<String> {
     let prefix = output(&["rev-parse", "--show-prefix"], root)?;
     let prefix = String::from_utf8_lossy(&prefix);
     Ok(format!("{}{CHANGESETS_DIR}", prefix.trim_end_matches('\n')))
-}
-
-/// Whether a release would read `path`: it looks at the Markdown files of the directory alone.
-fn is_changeset(path: &str, directory: &str) -> bool {
-    path.strip_prefix(directory)
-        .is_some_and(|name| name.ends_with(".md") && !name.contains('/'))
 }
 
 /// `text` made safe for a job log. A runner obeys `::command::` at the start of a line and
@@ -368,22 +334,6 @@ mod tests {
             std::fs::write(&event, payload).unwrap();
             let request = request(&[("GITHUB_EVENT_PATH", event.to_str().unwrap())]);
             assert_eq!(request.from_fork, from_fork);
-        }
-    }
-
-    #[test]
-    fn a_changeset_is_a_markdown_file_a_release_reads() {
-        for (path, expected) in [
-            ("app/.sampo/changesets/a.md", true),
-            ("app/.sampo/changesets/a.txt", false),
-            ("app/.sampo/changesets/old/a.md", false),
-            (".sampo/changesets/a.md", false),
-        ] {
-            assert_eq!(
-                is_changeset(path, "app/.sampo/changesets/"),
-                expected,
-                "{path}"
-            );
         }
     }
 

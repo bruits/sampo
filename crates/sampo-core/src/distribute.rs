@@ -165,7 +165,7 @@ pub(crate) fn distribute_from(
         .map(|configured| configured.forge().taps_url(&config.forge));
     let client = client.or(configured).ok_or_else(|| {
         SampoError::Config(
-            "cannot tell which repository holds the releases: set kind, url, and repository under [forge] in .sampo/config.toml".into(),
+            "cannot tell which repository holds the releases: set kind under [forge] in .sampo/config.toml, and url and repository if the origin remote does not give them (an instance under a path needs url)".into(),
         )
     })?;
     let kind = client.forge().kind;
