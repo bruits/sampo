@@ -31,7 +31,7 @@ pub use config::{
 };
 pub use distribute::{DistributeOutput, check_distribute_config, run_distribute};
 pub use enrichment::{
-    AcknowledgmentStyle, Acknowledgments, CommitInfo, GitHubUserInfo, enrich_changeset_message,
+    AcknowledgmentStyle, Acknowledgments, CommitInfo, enrich_changeset_message,
     get_commit_hash_for_path,
 };
 pub use errors::{Result, SampoError, WorkspaceError};
@@ -39,7 +39,7 @@ pub use filters::{
     filter_members, list_visible_packages, should_ignore_package, should_tag_unpublished,
     wildcard_match,
 };
-pub use forge::{Forge, ForgeKind};
+pub use forge::{Asset, Download, Forge, ForgeClient, ForgeKind, Release, Repository, Token};
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;
 pub use mirror::{mirror_parents, refuse_mirror_changesets, validate_mirrors};

@@ -1,5 +1,6 @@
-use super::github::Asset;
+use super::downloads::Downloads;
 use crate::errors::{Result, SampoError};
+use crate::forge::Asset;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -74,7 +75,7 @@ pub(super) struct Archive<'a> {
     pub platform: Platform,
     pub name: &'a str,
     pub url: &'a str,
-    pub sha256: &'a str,
+    pub sha256: String,
 }
 
 /// One archive per platform the release serves, sorted by platform. With `os`, the archives
@@ -83,6 +84,7 @@ pub(super) fn archives<'a>(
     assets: &'a [Asset],
     package_name: &str,
     os: Option<Os>,
+    downloads: &Downloads,
 ) -> Result<Vec<Archive<'a>>> {
     archives_by_platform(assets, package_name, os)?
         .into_iter()
@@ -91,7 +93,7 @@ pub(super) fn archives<'a>(
                 platform,
                 name: &asset.name,
                 url: &asset.url,
-                sha256: asset.sha256()?,
+                sha256: downloads.sha256(asset)?,
             })
         })
         .collect()
@@ -145,12 +147,13 @@ mod tests {
     use super::*;
 
     fn asset(name: &str) -> Asset {
-        serde_json::from_value(serde_json::json!({
-            "id": 1,
-            "name": name,
-            "browser_download_url": format!("https://example.com/{name}"),
-        }))
-        .unwrap()
+        let url = format!("https://example.com/{name}");
+        Asset {
+            name: name.to_string(),
+            url: url.clone(),
+            sha256: None,
+            download_url: url,
+        }
     }
 
     fn platform(os: Os, arch: Arch) -> Platform {

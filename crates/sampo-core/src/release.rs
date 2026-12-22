@@ -9,7 +9,7 @@ use crate::types::{
     Workspace, format_ambiguity_options,
 };
 use crate::{
-    AcknowledgmentStyle, Acknowledgments, Forge,
+    AcknowledgmentStyle, Acknowledgments, ForgeClient,
     changeset::{ChangesetInfo, parse_changeset, render_changeset_markdown_with_tags},
     config::{AutomaticEntries, BumpDependents, Config},
     current_branch, discover_workspace, enrich_changeset_message, get_commit_hash_for_path,
@@ -1788,8 +1788,7 @@ fn compute_initial_bumps(
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
     let mut used_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
 
-    let forge = Forge::resolve(&ws.root, cfg);
-    let token = forge.as_ref().and_then(Forge::token);
+    let client = ForgeClient::resolve(&ws.root, cfg);
 
     for cs in changesets {
         let mut consumed_changeset = false;
@@ -1820,8 +1819,7 @@ fn compute_initial_bumps(
                         &cs.message,
                         &hash,
                         &ws.root,
-                        forge.as_ref(),
-                        token.as_deref(),
+                        client.as_ref(),
                         cfg.changelog_show_commit_hash,
                         cfg.changelog_show_acknowledgments
                             .then_some(Acknowledgments {

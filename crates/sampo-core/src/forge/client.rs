@@ -1,0 +1,428 @@
+use super::{Forge, ForgeKind, Token, gitlab, rest};
+use crate::Config;
+use crate::errors::{Result, SampoError};
+use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::{StatusCode, Url, header, redirect};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::error::Error;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+/// An archive takes longer than an API answer.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const MAX_REDIRECTS: usize = 10;
+
+/// The published release of a tag.
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub assets: Vec<Asset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Asset {
+    pub name: String,
+    /// Where anyone downloads it from.
+    pub url: String,
+    /// In hexadecimal, when the forge gives one.
+    pub sha256: Option<String>,
+    /// Where [`ForgeClient::download`] reads it: the API on GitHub, which serves the assets of a
+    /// private repository where `url` does not.
+    pub(crate) download_url: String,
+}
+
+/// An asset saved by [`ForgeClient::download`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// What a forge says of a repository. A field is empty where the forge has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repository {
+    pub web_url: String,
+    pub description: Option<String>,
+    pub homepage: Option<String>,
+    /// An SPDX identifier.
+    pub license: Option<String>,
+}
+
+/// Talks to the API of one repository's forge.
+pub struct ForgeClient {
+    /// Built at the first request: a system without root certificates fails there, and one that
+    /// asks nothing of the forge needs none.
+    http: OnceLock<Client>,
+    forge: Forge,
+    token: Option<Token>,
+    repository: OnceLock<Repository>,
+    /// Set once the API has let a request time out.
+    timed_out: OnceLock<()>,
+}
+
+impl ForgeClient {
+    pub fn new(forge: Forge, token: Option<Token>) -> Self {
+        Self {
+            http: OnceLock::new(),
+            forge,
+            token,
+            repository: OnceLock::new(),
+            timed_out: OnceLock::new(),
+        }
+    }
+
+    /// The client of the repository checked out at `root`, with the token of the environment, or
+    /// `None` when nothing names its forge.
+    pub fn resolve(root: &Path, config: &Config) -> Option<Self> {
+        let forge = Forge::resolve(root, config)?;
+        let token = forge.token();
+        Some(Self::new(forge, token))
+    }
+
+    pub fn forge(&self) -> &Forge {
+        &self.forge
+    }
+
+    /// Whether requests carry a token, without which a forge hides its private repositories.
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// The account behind a commit, when the forge can tell. A release asks for each changeset,
+    /// so once a request has timed out this fails at once.
+    pub fn commit_author(&self, sha: &str) -> Result<Option<String>> {
+        if self.timed_out.get().is_some() {
+            return Err(self.error("look up a commit", "an earlier request timed out"));
+        }
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::commit_author(self, sha),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::commit_author(self, sha)
+            }
+        }
+    }
+
+    /// Whether `login` has a single commit in the repository. Only GitHub can tell, and only a
+    /// client with a token asks.
+    pub fn is_first_contribution(&self, login: &str) -> Result<bool> {
+        match self.forge.kind {
+            ForgeKind::GitHub if self.has_token() => rest::is_first_contribution(self, login),
+            _ => Ok(false),
+        }
+    }
+
+    /// The published release of `tag`. A draft is none.
+    pub fn release(&self, tag: &str) -> Result<Option<Release>> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::release(self, tag),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => rest::release(self, tag),
+        }
+    }
+
+    /// Asked once per client.
+    pub fn repository(&self) -> Result<&Repository> {
+        if let Some(repository) = self.repository.get() {
+            return Ok(repository);
+        }
+        let repository = match self.forge.kind {
+            ForgeKind::GitLab => gitlab::repository(self)?,
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => rest::repository(self)?,
+        };
+        Ok(self.repository.get_or_init(|| repository))
+    }
+
+    /// Checks that the name, which comes from the API and becomes a path, is a file name.
+    pub(crate) fn check_name(&self, asset: &Asset) -> Result<()> {
+        let name = &asset.name;
+        if Path::new(name).file_name() == Some(name.as_ref()) {
+            return Ok(());
+        }
+        Err(self.forge_error(&format!(
+            "the release asset '{name}' has a name that is not a file name"
+        )))
+    }
+
+    /// Saves `asset` in `dir` under its own name, and checks it against the digest the forge
+    /// gives, if any.
+    pub fn download(&self, asset: &Asset, dir: &Path) -> Result<Download> {
+        self.check_name(asset)?;
+        let name = &asset.name;
+        let action = format!("download the release asset '{name}'");
+        let mut response = self.follow(&asset.download_url, &action)?;
+
+        let path = dir.join(name);
+        let mut file = Hashed {
+            file: File::create(&path)?,
+            hasher: Sha256::new(),
+        };
+        response
+            .copy_to(&mut file)
+            .map_err(|e| self.error(&action, describe(e)))?;
+        let sha256: String = file
+            .hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if let Some(expected) = &asset.sha256
+            && !sha256.eq_ignore_ascii_case(expected)
+        {
+            return Err(self.forge_error(&format!(
+                "download of the release asset '{name}' failed: its sha256 is {sha256}, and the release says {expected}"
+            )));
+        }
+        Ok(Download { path, sha256 })
+    }
+
+    /// Reads `url` through any redirect. The token goes to the instance alone, not to the
+    /// object storage it redirects to, nor to an address elsewhere that a release names.
+    fn follow(&self, url: &str, action: &str) -> Result<Response> {
+        let mut url = Url::parse(url)
+            .map_err(|e| self.error(action, format!("its address is not a URL: {e}")))?;
+        let mut on_instance = [&self.forge.api_url, &self.forge.web_url]
+            .iter()
+            .any(|root| Url::parse(root).is_ok_and(|root| root.origin() == url.origin()));
+        for _ in 0..=MAX_REDIRECTS {
+            let request = self
+                .http(action)?
+                .get(url)
+                .header(header::ACCEPT, "application/octet-stream")
+                .timeout(DOWNLOAD_TIMEOUT);
+            let request = if on_instance {
+                self.authenticated(request)
+            } else {
+                request
+            };
+            let response = request
+                .send()
+                .map_err(|e| self.error(action, describe(e)))?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .filter(|_| status.is_redirection())
+                .and_then(|location| location.to_str().ok())
+                .and_then(|location| response.url().join(location).ok());
+            // A storage's error page can hold the signature of the address, so it stays out.
+            url = location.ok_or_else(|| {
+                // Forgejo lets a job's token read a private release, but not download its assets.
+                let refused = self.forge.kind == ForgeKind::Forgejo
+                    && status == StatusCode::NOT_FOUND
+                    && on_instance
+                    && self.has_token();
+                let hint = if refused {
+                    ". If this repository is private and the token is the job's own, set FORGEJO_TOKEN in the env of this step (github-token in the Action) to an access token that can read the repository."
+                } else {
+                    ""
+                };
+                self.error(action, format!("{status}{hint}"))
+            })?;
+            on_instance = false;
+        }
+        Err(self.error(action, "too many redirects"))
+    }
+
+    /// This client without its token.
+    pub(crate) fn anonymous(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            forge: self.forge.clone(),
+            token: None,
+            repository: OnceLock::new(),
+            timed_out: self.timed_out.clone(),
+        }
+    }
+
+    fn http(&self, action: &str) -> Result<&Client> {
+        if let Some(http) = self.http.get() {
+            return Ok(http);
+        }
+        // A redirect is followed within the instance and no further: reqwest drops
+        // `Authorization` on the way to another host, but not the headers of GitLab's tokens.
+        let within_the_instance = redirect::Policy::custom(|attempt| {
+            let previous = attempt.previous();
+            let same_origin = previous
+                .last()
+                .is_some_and(|from| from.origin() == attempt.url().origin());
+            if same_origin && previous.len() <= MAX_REDIRECTS {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(within_the_instance)
+            .user_agent(crate::USER_AGENT)
+            .build()
+            .map_err(|e| self.error(action, format!("no HTTP client: {}", describe(e))))?;
+        Ok(self.http.get_or_init(|| http))
+    }
+
+    fn authenticated(&self, request: RequestBuilder) -> RequestBuilder {
+        let request = match self.forge.kind {
+            ForgeKind::GitHub => request.header("X-GitHub-Api-Version", "2022-11-28"),
+            _ => request,
+        };
+        match (self.forge.kind, &self.token) {
+            (ForgeKind::GitHub, Some(Token::Access(token))) => request.bearer_auth(token),
+            (ForgeKind::Forgejo | ForgeKind::Gitea, Some(Token::Access(token))) => {
+                request.header(header::AUTHORIZATION, format!("token {token}"))
+            }
+            // The header every GitLab endpoint documents, the package registry included.
+            (ForgeKind::GitLab, Some(Token::Access(token))) => {
+                request.header("PRIVATE-TOKEN", token)
+            }
+            (ForgeKind::GitLab, Some(Token::GitLabJob(token))) => {
+                request.header("JOB-TOKEN", token)
+            }
+            (_, Some(Token::GitLabJob(_)) | None) => request,
+        }
+    }
+
+    /// Reads `url`, which the caller builds with [`Self::api_url`]. `action` completes
+    /// "failed to …".
+    pub(super) fn json<T: DeserializeOwned>(&self, url: Url, action: &str) -> Result<T> {
+        self.parsed(self.get(url, action)?, action)
+    }
+
+    /// Like [`Self::json`], with any status of `absent` read as "there is none".
+    pub(super) fn json_unless<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        action: &str,
+        absent: &[StatusCode],
+    ) -> Result<Option<T>> {
+        let response = self.get(url, action)?;
+        if absent.contains(&response.status()) {
+            return Ok(None);
+        }
+        self.parsed(response, action).map(Some)
+    }
+
+    fn get(&self, url: Url, action: &str) -> Result<Response> {
+        let mut request = self.authenticated(self.http(action)?.get(url));
+        if self.forge.kind == ForgeKind::GitHub {
+            request = request.header(header::ACCEPT, "application/vnd.github+json");
+        }
+        request.send().map_err(|e| {
+            if e.is_timeout() {
+                let _ = self.timed_out.set(());
+            }
+            self.error(action, describe(e))
+        })
+    }
+
+    fn parsed<T: DeserializeOwned>(&self, response: Response, action: &str) -> Result<T> {
+        self.successful(response, action)?
+            .json()
+            .map_err(|e| self.error(action, format!("unexpected response: {}", describe(e))))
+    }
+
+    fn successful(&self, response: Response, action: &str) -> Result<Response> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if let Some(location) = response.headers().get(header::LOCATION) {
+            let location = location.to_str().unwrap_or_default();
+            let location = location.split(['?', '#']).next().unwrap_or_default();
+            return Err(self.error(
+                action,
+                format!("{status}: the API redirects to {location}, which is not followed"),
+            ));
+        }
+        // Before the cut, which could leave half a token.
+        let body = self.redacted(&response.text().unwrap_or_default());
+        let detail: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let detail: String = detail.chars().take(300).collect();
+        Err(self.error(action, format!("{status}: {detail}")))
+    }
+
+    /// The API root followed by `segments`, each one escaped: a tag or a GitLab project path
+    /// holds slashes that are not separators.
+    pub(super) fn api_url<'a>(&self, segments: impl IntoIterator<Item = &'a str>) -> Result<Url> {
+        let root = &self.forge.api_url;
+        let invalid = |cause: &dyn fmt::Display| self.error("reach the API", cause);
+        let mut url = Url::parse(root).map_err(|e| invalid(&format_args!("{root}: {e}")))?;
+        url.path_segments_mut()
+            .map_err(|()| invalid(&format_args!("{root} cannot hold a path")))?
+            .pop_if_empty()
+            .extend(segments);
+        Ok(url)
+    }
+
+    pub(super) fn error(&self, action: &str, cause: impl fmt::Display) -> SampoError {
+        self.forge_error(&format!(
+            "failed to {action} on {} ({}): {cause}",
+            self.forge.kind, self.forge.repository
+        ))
+    }
+
+    /// Every error of this client goes through here.
+    fn forge_error(&self, message: &str) -> SampoError {
+        SampoError::Forge(self.redacted(message))
+    }
+
+    /// `text` without the token, which a forge can repeat: Forgejo quotes the one it refuses.
+    pub(crate) fn redacted(&self, text: &str) -> String {
+        match &self.token {
+            // A header loses the spaces around its value.
+            Some(Token::Access(token) | Token::GitLabJob(token)) if !token.trim().is_empty() => {
+                text.replace(token.trim(), "***")
+            }
+            _ => text.to_string(),
+        }
+    }
+}
+
+struct Hashed {
+    file: File,
+    hasher: Sha256,
+}
+
+impl Write for Hashed {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// `error` with its root cause, and without its URL, whose query can sign for a download.
+fn describe(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut root: &dyn Error = &error;
+    while let Some(source) = root.source() {
+        root = source;
+    }
+    let (summary, cause) = (error.to_string(), root.to_string());
+    if summary.contains(&cause) {
+        summary
+    } else {
+        format!("{summary}: {cause}")
+    }
+}
+
+/// A sha256 as a forge gives it, or `None` when it is something else.
+pub(super) fn checked_sha256(hex: &str) -> Option<String> {
+    (hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| hex.to_string())
+}
+
+/// `url` with a query string. `RequestBuilder::query` sits behind a reqwest feature the
+/// workspace does not enable.
+pub(super) fn with_query(mut url: Url, pairs: &[(&str, &str)]) -> Url {
+    url.query_pairs_mut().extend_pairs(pairs);
+    url
+}

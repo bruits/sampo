@@ -4,6 +4,10 @@
 //! very instance, then the `origin` remote. An `origin` on github.com goes before the CI of
 //! another forge.
 
+mod client;
+mod gitlab;
+mod rest;
+
 use crate::{Config, ForgeConfig};
 use reqwest::Url;
 use std::fmt;
@@ -11,6 +15,8 @@ use std::path::Path;
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::Once;
+
+pub use client::{Asset, Download, ForgeClient, Release, Repository};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeKind {
@@ -132,6 +138,27 @@ impl ForgeKind {
             .is_some_and(|url| url.host_str() == Some(domain))
     }
 
+    /// The variables a token for this forge goes by, the first one set wins.
+    fn token_variables(self) -> &'static [&'static str] {
+        match self {
+            Self::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
+            Self::GitLab => &["GITLAB_TOKEN"],
+            Self::Forgejo => &["FORGEJO_TOKEN"],
+            Self::Gitea => &["GITEA_TOKEN"],
+        }
+    }
+
+    /// The variables that hold the token this CI gives its job. Forgejo's runner exports it under
+    /// both names. Gitea's exports none: `GITHUB_TOKEN` is where a workflow passes it, and
+    /// `GITEA_TOKEN` is the user's.
+    fn job_token_variables(self) -> &'static [&'static str] {
+        match self {
+            Self::GitLab => &["CI_JOB_TOKEN"],
+            Self::Forgejo => &["GITHUB_TOKEN", "FORGEJO_TOKEN"],
+            Self::GitHub | Self::Gitea => &["GITHUB_TOKEN"],
+        }
+    }
+
     /// The variables a CI of this forge exports: its web URL, its API URL, and the repository.
     fn ci_variables(self) -> [&'static str; 3] {
         match self {
@@ -140,6 +167,24 @@ impl ForgeKind {
                 ["GITHUB_SERVER_URL", "GITHUB_API_URL", "GITHUB_REPOSITORY"]
             }
         }
+    }
+}
+
+/// What authenticates against a forge's API.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Token {
+    /// A token someone made, or the one a GitHub, Forgejo, or Gitea runner gives its job.
+    Access(String),
+    /// GitLab's `CI_JOB_TOKEN`, which goes in a header of its own and has fewer rights.
+    GitLabJob(String),
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Access(_) => "Access(..)",
+            Self::GitLabJob(_) => "GitLabJob(..)",
+        })
     }
 }
 
@@ -240,6 +285,11 @@ impl Forge {
             needed,
             web_url: forge.web_url.clone(),
             repository: forge.repository.clone(),
+            server_url: server_url_set_by_hand(env)
+                .and_then(|url| normalize_url(&url))
+                .filter(|url| {
+                    ForgeKind::of_public_url(url).is_none_or(|(kind, _)| kind != ForgeKind::GitHub)
+                }),
             unknown_domain: origin
                 .filter(|domain| ci.is_none() && ForgeKind::of_domain(domain).is_none()),
         };
@@ -262,7 +312,8 @@ impl Forge {
             .or_else(|| env("GITHUB_REPOSITORY").map(|_| ForgeKind::GitHub))?;
 
         let [web_var, api_var, repository_var] = kind.ci_variables();
-        // Outside a GitHub runner, `GITHUB_SERVER_URL` is set by hand, and was never read.
+        // Outside a GitHub runner, `GITHUB_SERVER_URL` is set by hand, and only says where the taps
+        // are.
         let ci_web_url = env(web_var)
             .filter(|_| ci == Some(kind))
             .and_then(|url| normalize_url(&url));
@@ -316,33 +367,72 @@ impl Forge {
         })
     }
 
-    /// The token for GitHub's API, from the environment. `None` for any other forge.
-    pub fn token(&self) -> Option<String> {
+    /// The token for this forge, from the environment.
+    pub fn token(&self) -> Option<Token> {
         self.token_from(&env_var)
     }
 
-    fn token_from(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-        if self.kind != ForgeKind::GitHub {
-            return None;
-        }
-        // In an Actions job, `GITHUB_TOKEN` is the job's own token, which stays on the instance
-        // the job runs on, as does a `GH_TOKEN` of the same value. Nothing marks a job's token
-        // exported as `GH_TOKEN` alone, so it passes for one made for this forge.
-        let at_home = match ForgeKind::of_ci(env) {
-            None | Some(ForgeKind::GitLab) => true,
-            Some(ForgeKind::GitHub) => {
-                let instance = env("GITHUB_SERVER_URL").and_then(|url| normalize_url(&url));
-                instance.as_deref().or(self.kind.public_url()) == Some(&self.web_url)
-            }
-            Some(ForgeKind::Forgejo | ForgeKind::Gitea) => false,
+    /// What the variables of a CI's job token hold stays on the instance the job runs on, whatever
+    /// the value and under any name that repeats it. Nothing marks a job's token left under
+    /// another name alone, so it passes for one made for this forge.
+    fn token_from(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<Token> {
+        let ci = ForgeKind::of_ci(env);
+        let job_tokens: Vec<String> = ci
+            .map_or(&[][..], ForgeKind::job_token_variables)
+            .iter()
+            .filter_map(|name| env(name))
+            .collect();
+        let at_home = ci.is_some_and(|ci| {
+            let [web_var, ..] = ci.ci_variables();
+            let instance = env(web_var).and_then(|url| normalize_url(&url));
+            ci.is_like(self.kind) && instance.as_deref().or(ci.public_url()) == Some(&self.web_url)
+        });
+
+        let named = self
+            .kind
+            .token_variables()
+            .iter()
+            .filter_map(|name| env(name))
+            .find(|token| at_home || !job_tokens.contains(token));
+        let token = named.or_else(|| job_tokens.first().cloned().filter(|_| at_home))?;
+        Some(
+            if self.kind == ForgeKind::GitLab && job_tokens.contains(&token) {
+                Token::GitLabJob(token)
+            } else {
+                Token::Access(token)
+            },
+        )
+    }
+
+    /// The variable to set by hand where [`Self::token`] finds none: the first one the CI does not
+    /// keep for its own instance, if any.
+    pub(crate) fn token_variable(&self) -> Option<&'static str> {
+        self.token_variable_from(&env_var)
+    }
+
+    fn token_variable_from(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+        let kept = match self.kind {
+            // Usually the token of a job, `GH_TOKEN` never is.
+            ForgeKind::GitHub => &["GITHUB_TOKEN"][..],
+            _ => ForgeKind::of_ci(env).map_or(&[][..], ForgeKind::job_token_variables),
         };
-        let github_token = env("GITHUB_TOKEN");
-        let gh_token = env("GH_TOKEN");
-        if at_home {
-            github_token.or(gh_token)
-        } else {
-            gh_token.filter(|token| github_token.as_ref() != Some(token))
-        }
+        let mut variables = self.kind.token_variables().iter().copied();
+        variables.find(|name| !kept.contains(name))
+    }
+
+    /// The web address under which `owner/repo` names a Homebrew tap: this instance, or the one a
+    /// `GITHUB_SERVER_URL` set by hand names when `section`, the `[forge]` one, is empty.
+    pub(crate) fn taps_url(&self, section: &ForgeConfig) -> String {
+        self.taps_url_from(section, &env_var)
+    }
+
+    fn taps_url_from(&self, section: &ForgeConfig, env: &dyn Fn(&str) -> Option<String>) -> String {
+        server_url_set_by_hand(env)
+            .filter(|_| self.kind == ForgeKind::GitHub && *section == ForgeConfig::default())
+            .map_or_else(
+                || self.web_url.clone(),
+                |url| url.trim_end_matches('/').to_string(),
+            )
     }
 
     pub fn commit_url(&self, sha: &str) -> String {
@@ -374,6 +464,9 @@ struct Deprecation {
     needed: bool,
     web_url: String,
     repository: String,
+    /// What a `GITHUB_SERVER_URL` set by hand names, when it is not github.com. Taps are there until
+    /// `[forge]` is written.
+    server_url: Option<String>,
     /// The domain of the `origin` remote, when nothing says which forge it runs.
     unknown_domain: Option<String>,
 }
@@ -404,7 +497,12 @@ impl fmt::Display for Deprecation {
             )?;
             repository = "owner/repo";
         }
-        if let Some(domain) = &self.unknown_domain {
+        if let Some(url) = &self.server_url {
+            write!(
+                f,
+                "GITHUB_SERVER_URL is {url}. If your repository is on that server, write this address as url. If only your Homebrew tap is, set tap to its full git URL. "
+            )?;
+        } else if let Some(domain) = &self.unknown_domain {
             write!(
                 f,
                 "If {domain} is a GitHub Enterprise Server, write its address as url. "
@@ -420,6 +518,12 @@ impl fmt::Display for Deprecation {
 
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// `GITHUB_SERVER_URL`, unless an Actions runner sets it.
+fn server_url_set_by_hand(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    env("GITHUB_SERVER_URL")
+        .filter(|_| matches!(ForgeKind::of_ci(env), None | Some(ForgeKind::GitLab)))
 }
 
 fn origin_url(root: &Path) -> Option<String> {
@@ -1315,28 +1419,30 @@ mod tests {
         );
     }
 
+    fn token(kind: ForgeKind, web_url: &str, env: &[(&str, &str)]) -> Option<Token> {
+        let env = |name: &str| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        };
+        forge(kind, web_url, "", "o/r").unwrap().token_from(&env)
+    }
+
     #[test]
     fn a_jobs_token_stays_on_the_instance_it_runs_on() {
-        fn token(kind: ForgeKind, web_url: &str, env: &[(&str, &str)]) -> Option<String> {
-            let env = |name: &str| {
-                env.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| value.to_string())
-            };
-            forge(kind, web_url, "", "o/r").unwrap().token_from(&env)
-        }
+        let access = |value: &str| Some(Token::Access(value.into()));
         let github = |env: &[(&str, &str)]| token(ForgeKind::GitHub, "https://github.com", env);
         let enterprise =
             |env: &[(&str, &str)]| token(ForgeKind::GitHub, "https://ghe.example.com", env);
 
         let both = [("GH_TOKEN", "cli"), ("GITHUB_TOKEN", "own")];
-        assert_eq!(github(&both).as_deref(), Some("own"));
-        assert_eq!(github(&both[..1]).as_deref(), Some("cli"));
-        assert_eq!(enterprise(&both).as_deref(), Some("own"));
+        assert_eq!(github(&both), access("own"));
+        assert_eq!(github(&both[..1]), access("cli"));
+        assert_eq!(enterprise(&both), access("own"));
         // Set by hand in GitLab CI, `GITHUB_TOKEN` is still GitHub's.
         assert_eq!(
-            github(&[("GITLAB_CI", "true"), ("GITHUB_TOKEN", "own")]).as_deref(),
-            Some("own")
+            github(&[("GITLAB_CI", "true"), ("GITHUB_TOKEN", "own")]),
+            access("own")
         );
 
         let job = |flag, server, gh_token| {
@@ -1349,22 +1455,299 @@ mod tests {
         };
         let on_github = |gh_token| job("GITHUB_ACTIONS", "https://github.com", gh_token);
         let on_enterprise = |gh_token| job("GITHUB_ACTIONS", "https://ghe.example.com/", gh_token);
-        assert_eq!(github(&on_github("cli")).as_deref(), Some("job"));
-        assert_eq!(enterprise(&on_enterprise("cli")).as_deref(), Some("job"));
+        assert_eq!(github(&on_github("cli")), access("job"));
+        assert_eq!(enterprise(&on_enterprise("cli")), access("job"));
 
         // Elsewhere, only a token of another value goes.
         assert_eq!(enterprise(&on_github("job")), None);
-        assert_eq!(enterprise(&on_github("cli")).as_deref(), Some("cli"));
+        assert_eq!(enterprise(&on_github("cli")), access("cli"));
         assert_eq!(github(&on_enterprise("job")), None);
-        assert_eq!(github(&on_enterprise("cli")).as_deref(), Some("cli"));
+        assert_eq!(github(&on_enterprise("cli")), access("cli"));
         for flag in ["FORGEJO_ACTIONS", "GITEA_ACTIONS"] {
             let runner = |gh_token| job(flag, "https://git.example.com", gh_token);
             assert_eq!(github(&runner("job")), None);
-            assert_eq!(github(&runner("cli")).as_deref(), Some("cli"));
+            assert_eq!(github(&runner("cli")), access("cli"));
         }
 
         for kind in [ForgeKind::Forgejo, ForgeKind::Gitea, ForgeKind::GitLab] {
             assert_eq!(token(kind, "https://github.com", &on_github("cli")), None);
+        }
+    }
+
+    #[test]
+    fn a_token_goes_to_the_kind_of_forge_its_variable_names() {
+        const KINDS: [(ForgeKind, &str); 5] = [
+            (ForgeKind::GitHub, "GITHUB_TOKEN"),
+            (ForgeKind::GitHub, "GH_TOKEN"),
+            (ForgeKind::GitLab, "GITLAB_TOKEN"),
+            (ForgeKind::Forgejo, "FORGEJO_TOKEN"),
+            (ForgeKind::Gitea, "GITEA_TOKEN"),
+        ];
+        for (named, variable) in KINDS {
+            for (kind, _) in KINDS {
+                let expected = (kind == named).then(|| Token::Access("own".into()));
+                assert_eq!(
+                    token(kind, "https://git.example.com", &[(variable, "own")]),
+                    expected,
+                    "{variable} on {kind}"
+                );
+            }
+        }
+        for (kind, _) in KINDS {
+            let stray = [("CI_JOB_TOKEN", "job")];
+            assert_eq!(token(kind, "https://git.example.com", &stray), None);
+        }
+    }
+
+    #[test]
+    fn a_forgejo_or_gitea_runners_token_stays_on_its_instance() {
+        let access = |value: &str| Some(Token::Access(value.into()));
+        let (home, other) = ("https://git.example.com", "https://other.example.com");
+        for (kind, flag, own) in [
+            (ForgeKind::Forgejo, "FORGEJO_ACTIONS", "FORGEJO_TOKEN"),
+            (ForgeKind::Gitea, "GITEA_ACTIONS", "GITEA_TOKEN"),
+            // A runner without a flag of its own, known by its API root.
+            (ForgeKind::Forgejo, "GITHUB_ACTIONS", "FORGEJO_TOKEN"),
+            (ForgeKind::Gitea, "GITHUB_ACTIONS", "GITEA_TOKEN"),
+        ] {
+            let runner = [
+                (flag, "true"),
+                ("GITHUB_SERVER_URL", "https://Git.example.com:443/"),
+                ("GITHUB_API_URL", "https://git.example.com/api/v1"),
+            ];
+            let with = |tokens: &[(&'static str, &'static str)]| [&runner[..], tokens].concat();
+
+            // Forgejo's runner exports the same token twice, Gitea's leaves it to the workflow.
+            let twice = with(&[("GITHUB_TOKEN", "job"), (own, "job")]);
+            assert_eq!(token(kind, home, &twice), access("job"));
+            assert_eq!(token(kind, other, &twice), None);
+            let once = with(&[("GITHUB_TOKEN", "job")]);
+            assert_eq!(token(kind, home, &once), access("job"));
+            assert_eq!(token(kind, other, &once), None);
+            assert_eq!(token(kind, home, &with(&[])), None);
+
+            let made = with(&[("GITHUB_TOKEN", "job"), (own, "own")]);
+            assert_eq!(token(kind, home, &made), access("own"));
+            // `FORGEJO_TOKEN` is the runner's whatever it holds, `GITEA_TOKEN` is the user's.
+            let away = (kind == ForgeKind::Gitea).then(|| Token::Access("own".into()));
+            assert_eq!(token(kind, other, &made), away);
+
+            let elsewhere = with(&[
+                ("GITHUB_TOKEN", "job"),
+                ("GH_TOKEN", "job"),
+                ("GITLAB_TOKEN", "job"),
+            ]);
+            for kind in [ForgeKind::GitHub, ForgeKind::GitLab] {
+                assert_eq!(token(kind, home, &elsewhere), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_forgejo_runners_token_stays_home_when_a_step_sets_its_own_github_token() {
+        let access = |value: &str| Some(Token::Access(value.into()));
+        let (home, other) = ("https://git.example.com", "https://other.example.com");
+        // Its own, an empty one, which reads as unset, and the untouched one.
+        for github_token in [
+            &[("GITHUB_TOKEN", "own")][..],
+            &[],
+            &[("GITHUB_TOKEN", "job")],
+        ] {
+            let job = [
+                &[
+                    ("FORGEJO_ACTIONS", "true"),
+                    ("GITHUB_SERVER_URL", home),
+                    ("FORGEJO_TOKEN", "job"),
+                ][..],
+                github_token,
+            ]
+            .concat();
+            assert_eq!(token(ForgeKind::Forgejo, home, &job), access("job"));
+            assert_eq!(token(ForgeKind::Forgejo, other, &job), None);
+
+            for (kind, variable) in [
+                (ForgeKind::GitHub, "GH_TOKEN"),
+                (ForgeKind::GitLab, "GITLAB_TOKEN"),
+                (ForgeKind::Gitea, "GITEA_TOKEN"),
+            ] {
+                let with = |value| [&job[..], &[(variable, value)]].concat();
+                assert_eq!(token(kind, other, &with("made")), access("made"));
+                assert_eq!(token(kind, other, &with("job")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn the_variable_to_set_is_one_that_is_read() {
+        let variable = |kind, ci: &'static str| {
+            forge(kind, "https://other.example.com", "", "o/r")
+                .unwrap()
+                .token_variable_from(&|name| (name == ci).then(|| "true".into()))
+        };
+        for ci in [
+            "",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "FORGEJO_ACTIONS",
+            "GITEA_ACTIONS",
+        ] {
+            assert_eq!(variable(ForgeKind::GitHub, ci), Some("GH_TOKEN"), "{ci}");
+            assert_eq!(
+                variable(ForgeKind::GitLab, ci),
+                Some("GITLAB_TOKEN"),
+                "{ci}"
+            );
+            assert_eq!(variable(ForgeKind::Gitea, ci), Some("GITEA_TOKEN"), "{ci}");
+            let forgejo = (ci != "FORGEJO_ACTIONS").then_some("FORGEJO_TOKEN");
+            assert_eq!(variable(ForgeKind::Forgejo, ci), forgejo, "{ci}");
+        }
+    }
+
+    #[test]
+    fn a_gitlab_job_token_is_told_apart_and_stays_on_its_instance() {
+        let access = |value: &str| Some(Token::Access(value.into()));
+        let job = Some(Token::GitLabJob("job".into()));
+        let (home, other) = ("https://gitlab.example.com", "https://gitlab.com");
+        let pipeline = |tokens: &[(&'static str, &'static str)]| {
+            let ci = [
+                ("GITLAB_CI", "true"),
+                ("CI_SERVER_URL", "https://gitlab.example.com"),
+                ("CI_JOB_TOKEN", "job"),
+            ];
+            [&ci[..], tokens].concat()
+        };
+        let gitlab = |web_url, tokens: &[_]| token(ForgeKind::GitLab, web_url, &pipeline(tokens));
+
+        assert_eq!(gitlab(home, &[]), job);
+        assert_eq!(gitlab(other, &[]), None);
+        // The same token under the other name is still the job's.
+        assert_eq!(gitlab(home, &[("GITLAB_TOKEN", "job")]), job);
+        assert_eq!(gitlab(other, &[("GITLAB_TOKEN", "job")]), None);
+        for web_url in [home, other] {
+            assert_eq!(gitlab(web_url, &[("GITLAB_TOKEN", "own")]), access("own"));
+        }
+
+        let everywhere = pipeline(&[
+            ("GITHUB_TOKEN", "job"),
+            ("GH_TOKEN", "job"),
+            ("FORGEJO_TOKEN", "job"),
+            ("GITEA_TOKEN", "job"),
+        ]);
+        for kind in [ForgeKind::GitHub, ForgeKind::Forgejo, ForgeKind::Gitea] {
+            assert_eq!(token(kind, home, &everywhere), None);
+        }
+    }
+
+    #[test]
+    fn github_named_by_a_deprecated_setting_gets_a_github_token_only() {
+        let token_sent = |config: &Config, env: &[(&str, &str)], remote| {
+            let (github, warning) = resolve_with_warning(config, env, remote).unwrap();
+            assert_eq!(github.api_url, "https://api.github.com", "{env:?}");
+            assert!(warning.is_some(), "{env:?}");
+            token(github.kind, &github.web_url, env)
+        };
+        let section = github_section("owner/repo");
+        let by_hand = [("GITHUB_REPOSITORY", "owner/repo")];
+        let gitlab_job = [
+            ("GITLAB_CI", "true"),
+            ("CI_SERVER_URL", "https://gitlab.com"),
+            ("CI_PROJECT_PATH", "group/project"),
+        ];
+        let foreign = [
+            ("CI_JOB_TOKEN", "job"),
+            ("GITLAB_TOKEN", "gitlab"),
+            ("FORGEJO_TOKEN", "forgejo"),
+            ("GITEA_TOKEN", "gitea"),
+        ];
+        let gitlab_remote = "https://gitlab.com/group/project.git";
+        for (ci, remote) in [
+            (&gitlab_job[..], gitlab_remote),
+            (&[], gitlab_remote),
+            (&[], "https://codeberg.org/owner/project.git"),
+            (&[], "https://gitea.com/owner/project.git"),
+        ] {
+            for (config, variable) in [(&section, &[][..]), (&detected(), &by_hand)] {
+                let sent = |tokens: &[_]| {
+                    let env = [ci, variable, &foreign, tokens].concat();
+                    token_sent(config, &env, Some(remote))
+                };
+                assert_eq!(sent(&[]), None, "{remote}");
+                for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
+                    let own = Some(Token::Access("own".into()));
+                    assert_eq!(sent(&[(name, "own")]), own, "{name}, {remote}");
+                    if !ci.is_empty() {
+                        assert_eq!(sent(&[(name, "job")]), None, "{name}, {remote}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_warning_names_the_server_a_hand_set_variable_places_the_taps_on() {
+        const SERVER: &str = "https://ghe.example.com";
+        let hint = "GITHUB_SERVER_URL is https://ghe.example.com. If your repository is on that server, write this address as url. If only your Homebrew tap is, set tap to its full git URL.";
+        let taps_url = |config: &Config, env: &[(&str, &str)], remote| {
+            let (forge, warning) = resolve_with_warning(config, env, remote).unwrap();
+            let read = |name: &str| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            };
+            (forge.taps_url_from(&config.forge, &read), warning)
+        };
+        let section = github_section("owner/repo");
+        let by_hand = [("GITHUB_REPOSITORY", "owner/repo")];
+        for (config, variable, remote) in [
+            (&section, &[][..], None),
+            // The variable says more than the domain of the remote.
+            (&section, &[], Some("git@ghe.example.com:owner/repo.git")),
+            (&section, &[("GITLAB_CI", "true")], None),
+            (
+                &detected(),
+                &by_hand,
+                Some("https://gitlab.com/group/project.git"),
+            ),
+        ] {
+            let with = |url| [variable, &[("GITHUB_SERVER_URL", url)]].concat();
+            let env = with("https://ghe.example.com/");
+            let (before, warning) = taps_url(config, &env, remote);
+            assert_eq!(before, SERVER);
+            let warning = warning.unwrap();
+            assert!(warning.contains(hint), "{warning}");
+            assert!(!warning.contains("GitHub Enterprise Server"), "{warning}");
+
+            let followed = forge_section(ForgeKind::GitHub, Some(SERVER), Some("owner/repo"));
+            assert_eq!(taps_url(&followed, &env, remote), (SERVER.into(), None));
+            // `[forge]` wins over the variable.
+            let public = "https://github.com";
+            let followed = forge_section(ForgeKind::GitHub, Some(public), Some("owner/repo"));
+            assert_eq!(taps_url(&followed, &env, remote), (public.into(), None));
+
+            for url in ["https://github.com/", "https://user:secret@ghe.example.com"] {
+                let (_, warning) = taps_url(config, &with(url), remote);
+                let warning = warning.unwrap();
+                assert!(!warning.contains("GITHUB_SERVER_URL"), "{warning}");
+                assert!(!warning.contains("secret"), "{warning}");
+            }
+        }
+
+        // Another forge has its own taps.
+        let stray = [("GITHUB_SERVER_URL", SERVER)];
+        let gitlab = Some("https://gitlab.com/group/project.git");
+        assert_eq!(
+            taps_url(&detected(), &stray, gitlab),
+            ("https://gitlab.com".into(), None)
+        );
+    }
+
+    #[test]
+    fn a_token_is_never_printed() {
+        for token in [
+            Token::Access("secret".into()),
+            Token::GitLabJob("secret".into()),
+        ] {
+            assert!(!format!("{token:?}").contains("secret"));
         }
     }
 }

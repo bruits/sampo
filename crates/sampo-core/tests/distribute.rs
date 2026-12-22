@@ -1,4 +1,4 @@
-//! Its own test binary: it sets the GitHub and git environment process-wide.
+//! Its own test binary: it sets the environment of the forge and of git process-wide.
 #![cfg(unix)]
 
 use sampo_core::{check_distribute_config, run_distribute};
@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tempfile::TempDir;
 
 const SHA: &str = "e062264a502ada4a747585b322023572b0b8812e0a4127ac6f1f030481ee986a";
@@ -57,10 +57,7 @@ fn served_release(tag: &str, names: &[&str], digest: Option<&str>) -> Vec<(Strin
     for (index, name) in names.iter().enumerate() {
         let id = index + 1;
         let contents = format!("contents of {name}");
-        let sha256: String = Sha256::digest(&contents)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let sha256 = sha256(&contents);
         assets.push(format!(
             r#"{{"id":{id},"name":"{name}","browser_download_url":"https://github.com/owner/repo/releases/download/{tag}/{name}","digest":"sha256:{}"}}"#,
             digest.unwrap_or(&sha256)
@@ -79,8 +76,19 @@ fn serve_github(mut routes: Vec<(String, String)>) -> String {
         "/repos/owner/repo".to_string(),
         r#"{"html_url":"https://github.com/owner/repo","description":"A tool that ships binaries.","homepage":"","license":{"spdx_id":"MIT"}}"#.to_string(),
     ));
+    serve(routes).0
+}
+
+/// Serves `routes` on a local port, whose address stands for `{base}` in a body, and records
+/// the paths asked for.
+fn serve(mut routes: Vec<(String, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    for (_, body) in &mut routes {
+        *body = body.replace("{base}", &base);
+    }
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&paths);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(&stream);
@@ -96,6 +104,7 @@ fn serve_github(mut routes: Vec<(String, String)>) -> String {
                 wants_bytes |= header.starts_with("accept:") && header.contains("octet-stream");
             }
             let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+            recorded.lock().unwrap().push(path.to_string());
             let (status, body) = match routes.iter().find(|(route, _)| route == path) {
                 // As GitHub does, an asset answers with its description unless its bytes are
                 // asked for.
@@ -112,7 +121,7 @@ fn serve_github(mut routes: Vec<(String, String)>) -> String {
             );
         }
     });
-    base
+    (base, paths)
 }
 
 /// Stands for the remote end: it records the key it is given, then runs the git command
@@ -165,6 +174,21 @@ impl Fixture {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         unsafe {
+            // The CI these tests run on, and the developer's tokens, say nothing here.
+            for name in [
+                "GITHUB_ACTIONS",
+                "FORGEJO_ACTIONS",
+                "GITEA_ACTIONS",
+                "GITLAB_CI",
+                "GITHUB_SERVER_URL",
+                "GITHUB_TOKEN",
+                "GH_TOKEN",
+                "GITLAB_TOKEN",
+                "FORGEJO_TOKEN",
+                "GITEA_TOKEN",
+            ] {
+                std::env::remove_var(name);
+            }
             std::env::set_var("GITHUB_API_URL", serve_github(routes));
             std::env::set_var("GITHUB_REPOSITORY", "owner/repo");
             // Keep the developer's git configuration (signing, credentials) out of the tap.
@@ -416,21 +440,202 @@ fn reports_every_failure_after_trying_every_release() {
     assert_eq!(fixture.tap_commits(), ["tool 1.0.0"]);
 }
 
+fn sha256(contents: &str) -> String {
+    Sha256::digest(contents)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The `[forge]` section of a repository on the stand-in at `base`.
+fn forge_section(kind: &str, base: &str, repository: &str) -> String {
+    format!("[forge]\nkind = \"{kind}\"\nurl = \"{base}\"\nrepository = \"{repository}\"\n")
+}
+
 #[test]
-fn refuses_a_repository_on_another_forge() {
+fn hashes_once_the_assets_a_forgejo_or_gitea_release_gives_no_digest_of() {
+    let linux = "tool-1.0.0-x86_64-unknown-linux-gnu.tar.gz";
+    let mac = "tool-1.0.0-aarch64-apple-darwin.tar.gz";
+    for (kind, license) in [("forgejo", ""), ("gitea", r#","licenses":["MIT"]"#)] {
+        let asset = |name: &str| {
+            format!(
+                r#"{{"id":1,"name":"{name}","browser_download_url":"{{base}}/owner/repo/releases/download/tool-v1.0.0/{name}"}}"#
+            )
+        };
+        let file = |name: &str| {
+            (
+                format!("/owner/repo/releases/download/tool-v1.0.0/{name}"),
+                format!("contents of {name}"),
+            )
+        };
+        let (base, paths) = serve(vec![
+            (
+                "/api/v1/repos/owner/repo/releases/tags/tool-v1.0.0".into(),
+                format!(
+                    r#"{{"draft":false,"assets":[{},{}]}}"#,
+                    asset(linux),
+                    asset(mac)
+                ),
+            ),
+            (
+                "/api/v1/repos/owner/repo".into(),
+                format!(
+                    r#"{{"html_url":"{{base}}/owner/repo","description":"A tool","website":""{license}}}"#
+                ),
+            ),
+            file(linux),
+            file(mac),
+        ]);
+        let fixture = Fixture::new(Vec::new());
+        fixture.tag("tool-v1.0.0");
+        fixture.write_config(&format!(
+            "{}[[distribute.homebrew]]\ntap = \"{}\"\n[[distribute.aur]]\nrepository = \"file://{}\"\n[[distribute.s3]]\nbucket = \"releases\"\n",
+            forge_section(kind, &base, "owner/repo"),
+            fixture.tap_url(),
+            fixture.aur.path().display()
+        ));
+
+        let output = run_distribute(fixture.root(), true, &[]).unwrap();
+        assert_eq!(output.tags, ["tool-v1.0.0"], "{kind}");
+        assert!(fixture.tap_commits().is_empty());
+        paths.lock().unwrap().clear();
+
+        run_distribute(fixture.root(), false, &[]).unwrap();
+
+        let formula = fixture.formula();
+        for name in [linux, mac] {
+            let url = format!("{base}/owner/repo/releases/download/tool-v1.0.0/{name}");
+            let digest = sha256(&format!("contents of {name}"));
+            assert!(
+                formula.contains(&format!("url \"{url}\"\n      sha256 \"{digest}\"")),
+                "{formula}"
+            );
+        }
+        assert!(formula.contains(&format!("homepage \"{base}/owner/repo\"")));
+        assert_eq!(formula.contains("license \"MIT\""), kind == "gitea");
+        let pkgbuild = git(fixture.aur.path(), &["show", "master:PKGBUILD"]);
+        assert!(
+            pkgbuild.contains(&sha256(&format!("contents of {linux}"))),
+            "{pkgbuild}"
+        );
+        assert!(fixture.recorded("aws").contains(&format!(
+            "s3://releases/tool-v1.0.0/{linux}: contents of {linux}"
+        )));
+
+        let mut paths = paths.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/api/v1/repos/owner/repo".to_string(),
+                "/api/v1/repos/owner/repo/releases/tags/tool-v1.0.0".to_string(),
+                format!("/owner/repo/releases/download/tool-v1.0.0/{mac}"),
+                format!("/owner/repo/releases/download/tool-v1.0.0/{linux}"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn takes_the_digests_of_a_gitlab_release_from_its_package_files() {
+    let name = "tool-1.0.0-x86_64-unknown-linux-gnu.tar.gz";
+    let project = "/api/v4/projects/group%2Fsub%2Ftool";
+    let link = format!("{project}/packages/generic/tool/1.0.0/{name}");
+    let (base, paths) = serve(vec![
+        (
+            format!("{project}/releases/tool-v1.0.0"),
+            format!(r#"{{"assets":{{"links":[{{"name":"{name}","url":"{{base}}{link}"}}]}}}}"#),
+        ),
+        (
+            format!(
+                "{project}/packages?package_type=generic&package_name=tool&package_version=1.0.0&per_page=100"
+            ),
+            r#"[{"id":7,"name":"tool","version":"1.0.0"}]"#.into(),
+        ),
+        (
+            format!("{project}/packages/7/package_files?per_page=100&page=1"),
+            format!(r#"[{{"file_name":"{name}","file_sha256":"{SHA}"}}]"#),
+        ),
+        (
+            project.into(),
+            r#"{"web_url":"https://gitlab.example.com/group/sub/tool","description":"A tool"}"#
+                .into(),
+        ),
+    ]);
     let fixture = Fixture::new(Vec::new());
-    fixture.configure(
-        "package = \"npm/tool\"\n[forge]\nkind = \"gitlab\"\nurl = \"http://127.0.0.1:9\"\nrepository = \"group/project\"",
-    );
     fixture.tag("tool-v1.0.0");
+    fixture.write_config(&format!(
+        "{}[[distribute.homebrew]]\ntap = \"{}\"\n",
+        forge_section("gitlab", &base, "group/sub/tool"),
+        fixture.tap_url()
+    ));
+
+    let output = run_distribute(fixture.root(), true, &[]).unwrap();
+    assert_eq!(output.tags, ["tool-v1.0.0"]);
+    assert!(fixture.tap_commits().is_empty());
+
+    run_distribute(fixture.root(), false, &[]).unwrap();
+    let formula = fixture.formula();
+    assert!(
+        formula.contains(&format!("url \"{base}{link}\"\n      sha256 \"{SHA}\""))
+            && formula.contains("homepage \"https://gitlab.example.com/group/sub/tool\""),
+        "{formula}"
+    );
+    assert!(!paths.lock().unwrap().contains(&link));
+
+    let error = run_distribute(fixture.root(), false, &["tool-v2.0.0".to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no published GitLab release for this tag")
+            && error.contains("set GITLAB_TOKEN to a token that can read its releases")
+            && !error.contains("the Action"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_server_url_set_by_hand_places_the_tap() {
+    let fixture = Fixture::new(vec![release("tool-v1.0.0", "1.0.0")]);
+    fixture.tag("tool-v1.0.0");
+    let server = TempDir::new().unwrap();
+    let tap = server.path().join("owner/homebrew-tap.git");
+    fs::create_dir_all(&tap).unwrap();
+    git(&tap, &["init", "--quiet", "--bare"]);
+    unsafe {
+        std::env::set_var(
+            "GITHUB_SERVER_URL",
+            format!("file://{}/", server.path().display()),
+        )
+    };
+    let entry = "[[distribute.homebrew]]\ntap = \"owner/homebrew-tap\"\n";
+
+    // `GITHUB_REPOSITORY` names the repository first, then the section does.
+    for (config, formula) in [
+        (entry.to_string(), "Formula/tool.rb"),
+        (
+            format!("{entry}name = \"other\"\n[github]\nrepository = \"owner/repo\"\n"),
+            "Formula/other.rb",
+        ),
+    ] {
+        fixture.write_config(&config);
+        run_distribute(fixture.root(), false, &[]).unwrap();
+        git(&tap, &["show", &format!("HEAD:{formula}")]);
+    }
+}
+
+#[test]
+fn names_what_to_set_when_nothing_tells_the_forge() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.tag("tool-v1.0.0");
+    unsafe { std::env::remove_var("GITHUB_REPOSITORY") };
 
     let error = run_distribute(fixture.root(), false, &[])
         .unwrap_err()
         .to_string();
 
     assert!(
-        error.contains("this repository is on GitLab (http://127.0.0.1:9)")
-            && error.contains("under [forge] in .sampo/config.toml"),
+        error.contains("set kind, url, and repository under [forge]"),
         "{error}"
     );
 }
@@ -608,6 +813,51 @@ arguments s3 cp --only-show-errors --endpoint-url https://store.invalid tool_1.0
 s3://releases/downloads/tool-v1.0.0-alpha.1/tool_1.0.0-alpha.1_amd64.deb: contents of tool_1.0.0-alpha.1_amd64.deb
 "
     );
+}
+
+#[test]
+fn a_failure_never_repeats_the_token_a_release_holds() {
+    let names = [
+        "tool-secret-x86_64-unknown-linux-gnu.tar.gz",
+        "tool-secret-x86_64-unknown-linux-gnu.tgz",
+    ];
+    let fixture = Fixture::new(served_release("tool-v1.0.0", &names, None));
+    fixture.tag("tool-v1.0.0");
+    fixture.write_config(&format!(
+        "[[distribute.homebrew]]\ntap = \"{}\"\n",
+        fixture.tap_url()
+    ));
+    unsafe { std::env::set_var("GITHUB_TOKEN", "secret") };
+
+    let error = run_distribute(fixture.root(), false, &[])
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("tool-***-x86_64-unknown-linux-gnu.tar.gz") && !error.contains("secret"),
+        "{error}"
+    );
+}
+
+#[test]
+fn uploads_a_release_to_each_of_two_buckets() {
+    let fixture = Fixture::new(served_release("tool-v1.0.0", &["tool.tar.gz"], None));
+    fixture.tag("tool-v1.0.0");
+    fixture.write_config(
+        "[[distribute.s3]]\nbucket = \"releases\"\n[[distribute.s3]]\nbucket = \"mirror\"\n",
+    );
+
+    run_distribute(fixture.root(), false, &[]).unwrap();
+
+    let uploads = fixture.recorded("aws");
+    for bucket in ["releases", "mirror"] {
+        assert!(
+            uploads.contains(&format!(
+                "s3://{bucket}/tool-v1.0.0/tool.tar.gz: contents of tool.tar.gz"
+            )),
+            "{uploads}"
+        );
+    }
 }
 
 #[test]

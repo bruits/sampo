@@ -162,7 +162,7 @@ trait DistributeChannel: Sized {
 pub struct HomebrewTap {
     /// May be left out in a workspace of one package.
     pub package: Option<String>,
-    /// `owner/repo` on GitHub, or any git URL.
+    /// `owner/repo` on the forge of the repository, or any git URL.
     pub tap: String,
     /// Formula name, the package name by default.
     pub name: Option<String>,

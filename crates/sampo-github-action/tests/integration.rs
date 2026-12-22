@@ -380,8 +380,12 @@ fn test_a_forgejo_job_links_the_changelog_to_its_instance() {
         "{changelog}"
     );
     assert!(changelog.contains("Thanks Test User!"), "{changelog}");
+    // The author is looked up where Forgejo serves a commit, and nothing else is asked.
     let requests = requests.lock().unwrap();
-    assert!(requests.is_empty(), "{requests:?}");
+    assert!(
+        matches!(&requests[..], [only] if only.starts_with("GET /repos/owner/repo/git/commits/")),
+        "{requests:?}"
+    );
 }
 
 #[test]

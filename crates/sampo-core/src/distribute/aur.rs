@@ -58,6 +58,7 @@ impl Channel for Package<'_> {
             &delivery.release.assets,
             &self.package.name,
             Some(Os::Linux),
+            delivery.downloads,
         )?;
         if archives.is_empty() {
             return Err(SampoError::Distribute(format!(
@@ -83,7 +84,7 @@ impl Channel for Package<'_> {
                         platform::archive_extension(archive.name).unwrap_or_default()
                     ),
                     url: archive.url,
-                    sha256: archive.sha256,
+                    sha256: &archive.sha256,
                 }
             })
             .collect();
@@ -92,7 +93,7 @@ impl Channel for Package<'_> {
             &entry.description,
             &entry.homepage,
             &entry.license,
-            delivery.github,
+            delivery.client,
         )?;
         let build = Build {
             name: &self.name,

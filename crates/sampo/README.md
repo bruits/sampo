@@ -129,10 +129,10 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 
 #### 4. Distribute binaries
 
-If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the GitHub Release of each version tag on the current commit. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the release of each version tag on the current commit, on GitHub, GitLab, Forgejo, or Gitea. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
 
 > [!IMPORTANT]
-> Build the archives in your own workflow, and attach them to the GitHub Release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input.
+> Build the archives in your own workflow, and attach them to the release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input on GitHub. On GitLab, attach them as release links, each named after its file (e.g. `my-cli_linux_amd64.tar.gz`). A link can point to a file of the project's generic package registry.
 
 > [!TIP]
 > Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.
@@ -245,8 +245,21 @@ url = "https://gitlab.example.com"
 
 If the `origin` remote is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`, set both `url` and `repository`, even when the instance is `https://github.com`.
 
+To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one.
+
+| Forge   | Variable                     | In the forge's own CI                                        |
+| ------- | ---------------------------- | ------------------------------------------------------------ |
+| GitHub  | `GITHUB_TOKEN` or `GH_TOKEN` | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
+| GitLab  | `GITLAB_TOKEN`               | Nothing to set, Sampo falls back to the job's `CI_JOB_TOKEN` |
+| Forgejo | `FORGEJO_TOKEN`              | Nothing to set, the runner exports it                        |
+| Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
+
 > [!NOTE]
-> In a GitHub, Forgejo, or Gitea Actions job, commit author lookups and `sampo distribute` send `GITHUB_TOKEN` only to the instance the job runs on. To reach another GitHub instance from there, set `GH_TOKEN` to a token of that instance, and never to the job's own.
+> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot authenticate to another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
+>
+> The token Forgejo gives to a job cannot download the release assets of a private repository. There, give `sampo distribute` an access token that can read the repository, as `FORGEJO_TOKEN` in the `env` of its step, or as the action's `github-token` input.
+>
+> Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
 
 ### `[github]` section
 
@@ -268,9 +281,9 @@ The `GITHUB_REPOSITORY` environment variable is deprecated in the same way when 
 
 `show_commit_hash`: Whether to include commit hash links in changelog entries (default: `true`). When enabled, changelog entries include clickable commit hash links that point to the commit on the repository's forge (see [`[forge]`](#forge-section)).
 
-`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries include author acknowledgments with special messages for first-time contributors. On GitHub, they name the author's account. On other forges, they give the Git author name.
+`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries thank the author by the name of their account on the repository's forge, or by their Git author name when the forge knows no account. On GitLab, the account is the author of the merge request that brought the commit. On GitHub, first-time contributors get a special message when a token is set.
 
-`exclude_acknowledgments`: GitHub usernames or Git author names to leave out of acknowledgments, matched case-insensitively (default: `[]`). Sampo thanks the Git author name when it can't resolve the GitHub username, so list both, e.g. `exclude_acknowledgments = ["octocat", "The Octocat"]`.
+`exclude_acknowledgments`: Usernames on the repository's forge or Git author names to leave out of acknowledgments, matched case-insensitively (default: `[]`). Sampo thanks the Git author name when it can't resolve the username, so list both, e.g. `exclude_acknowledgments = ["octocat", "The Octocat"]`.
 
 `show_release_date`: Whether to append a release date to each changelog heading (default: `true`).
 
@@ -320,13 +333,15 @@ A package, including a mirror's parent, can belong to several `fixed` and `linke
 
 Lists the channels `sampo distribute` sends each release to. Add one `[[distribute.<channel>]]` entry per package and destination.
 
+Homebrew and the AUR need the sha256 of each archive. Sampo takes it from the forge when it has one, as GitHub does for release assets and GitLab for the files of a project's package registry. Otherwise, as on Forgejo and Gitea, Sampo downloads the archive to compute it.
+
 `package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
 
 Homebrew and AUR entries also take the following keys:
 
 `binaries`: The executables to install, which must sit at the root of the archive or in its only top-level directory (default: one, named after the package).
 
-`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
+`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the repository on its forge). `license` takes an [SPDX identifier](https://spdx.org/licenses/), and has no default on GitLab and Forgejo.
 
 > [!IMPORTANT]
 > For Homebrew and the AUR, Sampo finds the archive of each platform by its file name, which must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`. Both download it without credentials, so the releases of a private repository can only go to a bucket.
@@ -335,7 +350,7 @@ Homebrew and AUR entries also take the following keys:
 
 Writes a formula from the macOS and Linux archives of the release, and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`. Pre-releases are skipped.
 
-`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
+`tap`: The repository of the tap, as `owner/repo` on the same forge as the package's repository, or as any git URL. Outside GitHub, your users first run `brew tap owner/tap <url>`. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
 
 `name`: The name of the formula (default: the package name).
 
@@ -349,7 +364,7 @@ Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives
 
 #### `[[distribute.s3]]` (beta)
 
-Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. On GitLab, a release link typed `runbook` or `image` is left out, so give the `runbook` type to a link that is not a file. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 `bucket`: The name of the bucket.
 

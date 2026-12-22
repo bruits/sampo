@@ -2185,7 +2185,6 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror",
- "tokio",
  "toml",
  "toml_edit",
  "tree-sitter",

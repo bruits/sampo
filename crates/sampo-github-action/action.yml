@@ -126,6 +126,18 @@ runs:
 
         # If an explicit token input is provided, use it
         if [[ -n "${INPUT_GITHUB_TOKEN:-}" ]]; then
+          # Forgejo's runner also exports the job's token as FORGEJO_TOKEN, which Sampo reads
+          # before GITHUB_TOKEN on that instance, so it goes for the input to win. Sampo knows the
+          # job's token by these two variables, so its copies under other names go with them.
+          if [[ "${FORGEJO_ACTIONS:-}" == "true" ]]; then
+            for name in GH_TOKEN GITLAB_TOKEN GITEA_TOKEN; do
+              value="${!name:-}"
+              if [[ "${value}" == "${GITHUB_TOKEN:-}" || "${value}" == "${FORGEJO_TOKEN:-}" ]]; then
+                unset "${name}"
+              fi
+            done
+            unset FORGEJO_TOKEN
+          fi
           export GITHUB_TOKEN="${INPUT_GITHUB_TOKEN}"
         fi
 

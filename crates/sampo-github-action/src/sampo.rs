@@ -5,7 +5,7 @@ use sampo_core::types::{
     ChangelogCategory, PackageSpecifier, SpecResolution, format_ambiguity_options,
 };
 use sampo_core::{
-    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, Forge, PublishExtraArgs,
+    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, ForgeClient, PublishExtraArgs,
     PublishOutput, detect_all_dependency_explanations, discover_workspace,
     enrich_changeset_message, filter_prerelease_entries, get_commit_hash_for_path, load_changesets,
     mirror_parents, run_publish as core_publish, run_release as core_release,
@@ -188,8 +188,7 @@ pub fn build_release_pr_body(
     // Group messages per canonical package id by category
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
 
-    let forge = Forge::resolve(workspace, config);
-    let token = forge.as_ref().and_then(Forge::token);
+    let client = ForgeClient::resolve(workspace, config);
 
     for cs in &changesets {
         let mut enriched: Option<String> = None;
@@ -208,8 +207,7 @@ pub fn build_release_pr_body(
                                 &cs.message,
                                 &hash,
                                 workspace,
-                                forge.as_ref(),
-                                token.as_deref(),
+                                client.as_ref(),
                                 config.changelog_show_commit_hash,
                                 config
                                     .changelog_show_acknowledgments
@@ -997,7 +995,7 @@ mod tests {
         write("src/lib.rs", "");
         write(
             ".sampo/config.toml",
-            "[forge]\nkind = \"gitlab\"\nurl = \"https://gitlab.example.com\"\nrepository = \"group/project\"\n",
+            "[forge]\nkind = \"gitlab\"\nurl = \"http://127.0.0.1:9\"\nrepository = \"group/project\"\n",
         );
         write(
             ".sampo/changesets/minor.md",
@@ -1032,7 +1030,7 @@ mod tests {
         let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
 
         assert!(
-            pr_body.contains("](https://gitlab.example.com/group/project/-/commit/"),
+            pr_body.contains("](http://127.0.0.1:9/group/project/-/commit/"),
             "{pr_body}"
         );
         assert!(

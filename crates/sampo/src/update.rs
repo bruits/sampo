@@ -47,15 +47,21 @@ pub fn run(args: &UpdateArgs) -> Result<bool> {
     Ok(true)
 }
 
+fn github_error(action: &str, cause: impl std::fmt::Display) -> SampoError {
+    SampoError::Forge(format!(
+        "failed to {action} on GitHub ({REPO_OWNER}/{REPO_NAME}): {cause}"
+    ))
+}
+
 /// Fetches all releases from the GitHub repository.
 fn fetch_sampo_releases() -> Result<Vec<Release>> {
     let releases = ReleaseList::configure()
         .repo_owner(REPO_OWNER)
         .repo_name(REPO_NAME)
         .build()
-        .map_err(|e| SampoError::GitHub(format!("Failed to configure release list: {e}")))?
+        .map_err(|e| github_error("list the releases of Sampo", e))?
         .fetch()
-        .map_err(|e| SampoError::GitHub(format!("Failed to fetch releases: {e}")))?;
+        .map_err(|e| github_error("list the releases of Sampo", e))?;
 
     Ok(releases)
 }
@@ -116,9 +122,9 @@ fn perform_update(target_tag: &str) -> Result<()> {
         .show_output(false)
         .no_confirm(true)
         .build()
-        .map_err(|e| SampoError::GitHub(format!("Failed to configure update: {e}")))?
+        .map_err(|e| github_error("get the update", e))?
         .update()
-        .map_err(|e| SampoError::GitHub(format!("Failed to update: {e}")))?;
+        .map_err(|e| github_error("get the update", e))?;
 
     Ok(())
 }
