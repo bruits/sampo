@@ -2,8 +2,9 @@
 
 use super::ForgeKind;
 use super::client::{
-    Asset, ChangeRequest, ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
-    ReleaseState, Repository, checked_sha256, with_query,
+    Asset, ChangeRequest, ChangeRequestDetails, Comment, ForgeClient, NewFile, Release,
+    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, checked_sha256,
+    decoded_text, with_query,
 };
 use crate::errors::{Result, SampoError};
 use reqwest::{Method, StatusCode, Url};
@@ -20,7 +21,7 @@ struct CommitAnswer {
     author: Option<Account>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Account {
     login: String,
 }
@@ -86,6 +87,33 @@ struct Branch {
 #[derive(Deserialize, PartialEq)]
 struct BranchRepository {
     full_name: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequestAnswer {
+    body: Option<String>,
+    head: Head,
+    base: Branch,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    sha: String,
+    #[serde(flatten)]
+    branch: Branch,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct ChangedFile {
+    filename: String,
+    previous_filename: Option<String>,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct FileAnswer {
+    /// None for what is not a file, such as a submodule.
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -314,6 +342,105 @@ fn open_pull_request(client: &ForgeClient, head: &str, base: &str) -> Result<Opt
         }
     }
     Ok(None)
+}
+
+pub(super) fn pull_request(client: &ForgeClient, number: u64) -> Result<ChangeRequestDetails> {
+    let url = repository_url(client, &["pulls", &number.to_string()])?;
+    let pull: PullRequestAnswer = client.json(url, "read the pull request")?;
+    let head = pull.head.branch;
+    Ok(ChangeRequestDetails {
+        from_fork: head.repo != pull.base.repo || is_agit_branch(&head.name),
+        head_branch: head.name,
+        base_branch: pull.base.name,
+        head_commit: pull.head.sha,
+        body: pull.body.unwrap_or_default(),
+    })
+}
+
+/// Whether a pull request has no branch at its head. Forgejo and Gitea open one for anyone who
+/// pushes to `refs/for/<base>` (AGit), and name the repository itself as its origin.
+pub(crate) fn is_agit_branch(head_ref: &str) -> bool {
+    head_ref.starts_with("refs/pull/")
+}
+
+pub(super) fn added_files(client: &ForgeClient, number: u64) -> Result<Vec<NewFile>> {
+    let url = repository_url(client, &["pulls", &number.to_string(), "files"])?;
+    let files: Vec<ChangedFile> =
+        client.every_page(&url, "list the files of the pull request", None)?;
+    Ok(files
+        .into_iter()
+        .filter(|file| {
+            file.status == "added" || file.status == "renamed" && file.previous_filename.is_some()
+        })
+        .map(|file| NewFile {
+            path: file.filename,
+            moved_from: file.previous_filename,
+        })
+        .collect())
+}
+
+pub(super) fn file_at(client: &ForgeClient, path: &str, commit: &str) -> Result<String> {
+    let action = format!("read {path:?} at {commit}");
+    let segments: Vec<&str> = ["contents"].into_iter().chain(path.split('/')).collect();
+    let url = with_query(repository_url(client, &segments)?, &[("ref", commit)]);
+    let file: FileAnswer = client.json(url, &action)?;
+    let content = file
+        .content
+        .ok_or_else(|| client.error(&action, "it is not a file"))?;
+    decoded_text(&content).map_err(|e| client.error(&action, e))
+}
+
+pub(super) fn comments(client: &ForgeClient, number: u64) -> Result<Vec<Comment>> {
+    #[derive(Deserialize, PartialEq)]
+    struct CommentAnswer {
+        id: u64,
+        user: Option<Account>,
+        body: Option<String>,
+    }
+
+    let url = repository_url(client, &["issues", &number.to_string(), "comments"])?;
+    let comments: Vec<CommentAnswer> =
+        client.every_page(&url, "list the comments of the pull request", None)?;
+    Ok(comments
+        .into_iter()
+        .map(|comment| Comment {
+            id: comment.id,
+            author: comment.user.map(|user| user.login),
+            body: comment.body.unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// Updates the comment `id`, or creates one.
+pub(super) fn write_comment(
+    client: &ForgeClient,
+    number: u64,
+    id: Option<u64>,
+    body: &str,
+) -> Result<()> {
+    let (method, url) = match id {
+        Some(id) => (
+            Method::PATCH,
+            repository_url(client, &["issues", "comments", &id.to_string()])?,
+        ),
+        None => (
+            Method::POST,
+            repository_url(client, &["issues", &number.to_string(), "comments"])?,
+        ),
+    };
+    client
+        .write::<IgnoredAny>(
+            method,
+            url,
+            &json!({ "body": body }),
+            "comment on the pull request",
+        )
+        .map(drop)
+}
+
+pub(super) fn account(client: &ForgeClient) -> Result<String> {
+    let account: Account = client.json(client.api_url(["user"])?, "read whose token this is")?;
+    Ok(account.login)
 }
 
 pub(super) fn ensure_release(

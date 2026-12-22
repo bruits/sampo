@@ -40,6 +40,11 @@ impl<'a> Checkout<'a> {
 
     /// The client of the forge, which writing needs a token for.
     pub fn client(&self) -> Result<ForgeClient> {
+        self.client_to("write to")
+    }
+
+    /// Like [`Self::client`], to do something else: `action` completes "no token to …".
+    pub fn client_to(&self, action: &str) -> Result<ForgeClient> {
         let forge = self.forge.clone().ok_or_else(|| {
             let fix = if self.job_forge_only {
                 "the runner has to set GITHUB_REPOSITORY"
@@ -47,7 +52,7 @@ impl<'a> Checkout<'a> {
                 "set kind and url under [forge] in .sampo/config.toml, and repository if the origin remote does not name it"
             };
             SampoError::Config(format!(
-                "cannot tell which repository to release: {fix}"
+                "cannot tell which repository to use: {fix}"
             ))
         })?;
         if self.token.is_none() {
@@ -57,7 +62,7 @@ impl<'a> Checkout<'a> {
                 format!("set {} in the environment", forge.kind.token_variables()[0])
             };
             return Err(SampoError::Forge(format!(
-                "no token to write to {} ({}): {fix}",
+                "no token to {action} {} ({}): {fix}",
                 forge.kind, forge.repository
             )));
         }
@@ -140,12 +145,13 @@ impl<'a> Checkout<'a> {
     }
 
     /// Refuses a shallow clone. Git credits there every earlier change to the oldest commit it has,
-    /// and the tags that say what is released are often missing.
+    /// and the tags that say what is released are often missing, as is the commit where a PR
+    /// started.
     pub fn check_history(&self) -> Result<()> {
         let shallow = output(&["rev-parse", "--is-shallow-repository"], self.root);
         if shallow.is_ok_and(|answer| answer.trim_ascii() == b"true") {
             return Err(SampoError::Git(
-                "this checkout is a shallow clone, without the history and tags a release is computed from. Fetch them all, with GIT_DEPTH: 0 in GitLab CI, or fetch-depth: 0 on actions/checkout.".into(),
+                "this checkout is a shallow clone, without the history and tags Sampo reads. Fetch them all, with GIT_DEPTH: 0 in GitLab CI, or fetch-depth: 0 on actions/checkout.".into(),
             ));
         }
         Ok(())

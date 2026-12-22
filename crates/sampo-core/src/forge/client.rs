@@ -2,6 +2,8 @@ use super::github::{self, TreeEntry};
 use super::{Forge, ForgeKind, Token, gitlab, rest};
 use crate::Config;
 use crate::errors::{Result, SampoError, io_error_with_path};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, StatusCode, Url, header, redirect};
 use serde::Serialize;
@@ -18,6 +20,7 @@ use std::time::Duration;
 /// An archive takes longer than an API answer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_REDIRECTS: usize = 10;
+const MAX_LIST_PAGES: u32 = 100;
 
 /// The published release of a tag.
 #[derive(Debug, Clone)]
@@ -99,6 +102,43 @@ pub enum ReleaseState {
     /// Made public by this call.
     Published,
     AlreadyPublished,
+}
+
+/// A pull request or merge request, as its forge describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRequestDetails {
+    pub head_branch: String,
+    pub base_branch: String,
+    /// The last commit of the head branch.
+    pub head_commit: String,
+    pub body: String,
+    /// Whether someone who cannot push to the repository may have opened it: its head branch is in
+    /// another one, which may be deleted, or in none.
+    pub from_fork: bool,
+}
+
+/// What [`ForgeClient::upsert_comment`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentOutcome {
+    Created,
+    Updated,
+    /// The comment already said the same.
+    Unchanged,
+}
+
+/// A file a change request adds or moves.
+pub(super) struct NewFile {
+    pub path: String,
+    pub moved_from: Option<String>,
+}
+
+/// A comment of a change request.
+#[derive(PartialEq)]
+pub(super) struct Comment {
+    pub id: u64,
+    /// `None` for a deleted account.
+    pub author: Option<String>,
+    pub body: String,
 }
 
 /// Talks to the API of one repository's forge.
@@ -194,6 +234,103 @@ impl ForgeClient {
             ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
                 rest::ensure_pull_request(self, head, base, title, body)
             }
+        }
+    }
+
+    /// The pull request or merge request `number` of the repository.
+    pub fn change_request(&self, number: u64) -> Result<ChangeRequestDetails> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::merge_request(self, number),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::pull_request(self, number)
+            }
+        }
+    }
+
+    /// The paths under `directory` that a change request adds, or moves there from elsewhere.
+    pub fn added_files(&self, number: u64, directory: &str) -> Result<Vec<String>> {
+        let files = match self.forge.kind {
+            ForgeKind::GitLab => gitlab::added_files(self, number)?,
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::added_files(self, number)?
+            }
+        };
+        let is_inside = |path: &String| Path::new(path).starts_with(directory);
+        Ok(files
+            .into_iter()
+            .filter(|file| {
+                is_inside(&file.path) && !file.moved_from.as_ref().is_some_and(is_inside)
+            })
+            .map(|file| file.path)
+            .collect())
+    }
+
+    /// The text of the file at `path` in `commit`. The commit can be the head of a fork's change
+    /// request, which its forge also keeps in the repository the request goes to.
+    pub fn file_at(&self, path: &str, commit: &str) -> Result<String> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::file_at(self, path, commit),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::file_at(self, path, commit)
+            }
+        }
+    }
+
+    /// Keeps one comment that starts with `marker` on a change request: creates it, or updates
+    /// the one the account of the token wrote, when the text differs.
+    ///
+    /// Anyone can write the marker, so a comment by someone else is left alone, whatever it says.
+    /// When a comment has the marker and the forge does not say whose token this is, nothing is
+    /// written: it may be ours, and a new one at each run would pile up.
+    pub fn upsert_comment(&self, number: u64, marker: &str, text: &str) -> Result<CommentOutcome> {
+        let on_gitlab = self.forge.kind == ForgeKind::GitLab;
+        if on_gitlab {
+            gitlab::check_comment_token(self)?;
+        }
+        let body = format!("{marker}\n{text}");
+        let body = if on_gitlab {
+            gitlab::without_quick_actions(&body)
+        } else {
+            body
+        };
+
+        let mut marked = if on_gitlab {
+            gitlab::comments(self, number)?
+        } else {
+            rest::comments(self, number)?
+        };
+        marked.retain(|comment| comment.body.starts_with(marker));
+        let ours = if marked.is_empty() {
+            None
+        } else {
+            let account = self.account()?;
+            marked
+                .into_iter()
+                .find(|comment| comment.author.as_ref() == Some(&account))
+        };
+
+        let id = match ours {
+            Some(ours) if is_same_text(&ours.body, &body) => return Ok(CommentOutcome::Unchanged),
+            ours => ours.map(|comment| comment.id),
+        };
+        if on_gitlab {
+            gitlab::write_comment(self, number, id, &body)?;
+        } else {
+            rest::write_comment(self, number, id, &body)?;
+        }
+        Ok(match id {
+            Some(_) => CommentOutcome::Updated,
+            None => CommentOutcome::Created,
+        })
+    }
+
+    /// The login of the account the token acts as.
+    fn account(&self) -> Result<String> {
+        match self.forge.kind {
+            // `GET /user` refuses the token of a GitHub Actions job.
+            ForgeKind::GitHub => github::viewer(self),
+            ForgeKind::GitLab => gitlab::account(self),
+            ForgeKind::Forgejo | ForgeKind::Gitea => rest::account(self),
         }
     }
 
@@ -439,6 +576,37 @@ impl ForgeClient {
         self.parsed(response, action).map(Some)
     }
 
+    /// Reads every page of the list at `url`. A list cut short would look complete, so one that
+    /// is too long is an error. `hint` is for [`Self::parsed_or_hint`].
+    pub(super) fn every_page<T: DeserializeOwned + PartialEq>(
+        &self,
+        url: &Url,
+        action: &str,
+        hint: Option<&str>,
+    ) -> Result<Vec<T>> {
+        let mut items: Vec<T> = Vec::new();
+        for page in 1..=MAX_LIST_PAGES {
+            // Each forge reads one of the two sizes, and may give fewer.
+            let url = with_query(
+                url.clone(),
+                &[
+                    ("per_page", "100"),
+                    ("limit", "50"),
+                    ("page", &page.to_string()),
+                ],
+            );
+            // After the last page of files, Forgejo answers `null`.
+            let next: Option<Vec<T>> = self.parsed_or_hint(self.get(url, action)?, action, hint)?;
+            let next = next.unwrap_or_default();
+            // Forgejo and Gitea give all the comments at once, whatever the page.
+            if next.is_empty() || items.ends_with(&next) {
+                return Ok(items);
+            }
+            items.extend(next);
+        }
+        Err(self.error(action, "the list is too long to read"))
+    }
+
     fn get(&self, url: Url, action: &str) -> Result<Response> {
         self.answer(self.request(Method::GET, url, action)?, action)
     }
@@ -502,6 +670,26 @@ impl ForgeClient {
             .map_err(|e| self.error(action, format!("unexpected response: {}", describe(e))))
     }
 
+    /// Like [`Self::parsed`], with `hint` after the error when the forge refuses to answer the token.
+    pub(super) fn parsed_or_hint<T: DeserializeOwned>(
+        &self,
+        response: Response,
+        action: &str,
+        hint: Option<&str>,
+    ) -> Result<T> {
+        let is_refused = matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        );
+        self.parsed(response, action)
+            .map_err(|error| match (error, hint) {
+                (SampoError::Forge(message), Some(hint)) if is_refused => {
+                    SampoError::Forge(format!("{message}. {hint}"))
+                }
+                (error, _) => error,
+            })
+    }
+
     fn successful(&self, response: Response, action: &str) -> Result<Response> {
         let status = response.status();
         if status.is_success() {
@@ -561,6 +749,18 @@ impl ForgeClient {
             _ => text.to_string(),
         }
     }
+}
+
+/// Whether a forge stored `sent` as `stored`: they can change line endings and trim the end.
+fn is_same_text(stored: &str, sent: &str) -> bool {
+    stored.replace("\r\n", "\n").trim_end() == sent.replace("\r\n", "\n").trim_end()
+}
+
+/// The text of a file the API gives in base64, on several lines on some forges.
+pub(super) fn decoded_text(content: &str) -> std::result::Result<String, base64::DecodeError> {
+    let encoded: String = content.split_ascii_whitespace().collect();
+    let bytes = BASE64_STANDARD.decode(encoded)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 struct Hashed {

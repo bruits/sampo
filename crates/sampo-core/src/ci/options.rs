@@ -14,7 +14,8 @@ pub struct Options {
     /// Sampo does not recognise, which does not say what forge its job is on.
     pub job_forge_only: bool,
     /// Take the checkout as it comes, which the GitHub Action has always done and only it should:
-    /// - a shallow clone is accepted, though a release computed from one may be wrong,
+    /// - a shallow clone is accepted, though a release computed from one may be wrong. A check
+    ///   that reads git still refuses it,
     /// - release and stabilize PRs also commit the files that were untracked before the run.
     pub accept_any_checkout: bool,
     /// The branch release PRs merge into, or the current one.
@@ -39,6 +40,10 @@ pub struct Options {
     /// The slug of the category of those discussions, or `announcements`.
     pub discussion_category: Option<String>,
     pub publish_args: PublishExtraArgs,
+    /// The number of the PR to check, or the one of the pipeline.
+    pub pull_request: Option<u64>,
+    /// Fail the check of a PR that adds no changeset.
+    pub require_changeset: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,20 +57,22 @@ pub enum Command {
     Publish,
     /// Distribute the releases of the tags at HEAD.
     Distribute,
+    /// Look for changesets in a PR, and leave a comment on it.
+    Check,
 }
 
-/// The front end a release PR names as its author.
+/// The front end a release PR names as its author, by which
+/// [`is_release_request`](crate::check::is_release_request) knows one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Signature {
     #[default]
     Cli,
-    /// The GitHub App tells release PRs apart by this one.
     GitHubAction,
 }
 
 impl Signature {
     /// A Markdown link to the documentation of the front end.
-    pub(super) fn link(self) -> &'static str {
+    pub(crate) fn link(self) -> &'static str {
         match self {
             Self::Cli => {
                 "[Sampo](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#any-ci)"

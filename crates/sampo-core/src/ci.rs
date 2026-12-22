@@ -1,9 +1,11 @@
 //! What a pipeline runs to release a repository, on any CI and forge: it opens or updates
-//! the release PR, publishes once that is merged, pushes the tags, and creates their releases.
+//! the release PR, publishes once that is merged, pushes the tags, and creates their releases. It
+//! also checks that the other PRs add their changesets.
 //!
 //! `sampo ci` and the GitHub Action are its two front ends.
 
 mod assets;
+mod check;
 mod git;
 mod options;
 mod pr_body;
@@ -36,9 +38,9 @@ pub struct Report {
 impl Report {
     /// Appends `released` and `published` to the file at `output` as `key=value` lines, and
     /// returns the result of the run. One that failed only says `published`, once something was.
-    /// `distribute` does neither, so it leaves alone what an earlier run wrote there.
+    /// `distribute` and `check` do neither, so they leave alone what an earlier run wrote there.
     pub fn finish(self, output: Option<&Path>) -> Result<()> {
-        if self.command == Command::Distribute {
+        if matches!(self.command, Command::Distribute | Command::Check) {
             return self.result;
         }
         let lines = match (&self.result, self.published) {
@@ -78,6 +80,12 @@ pub fn run(workspace: &Path, options: &Options) -> Report {
 fn run_command(workspace: &Path, options: &Options, published: &mut bool) -> Result<bool> {
     let config = Config::load(workspace)?;
     let checkout = Checkout::new(workspace, &config, options.job_forge_only);
+
+    // A PR is never on a release branch, and nothing here releases it.
+    if options.command == Command::Check {
+        check::check(checkout, options, &config)?;
+        return Ok(false);
+    }
 
     // Only reads releases that exist already, so it runs from any checkout, a tag's included.
     if options.command == Command::Distribute {
@@ -121,7 +129,9 @@ fn run_command(workspace: &Path, options: &Options, published: &mut bool) -> Res
             publish::publish_and_distribute(&checkout, options, &config, &branch, published)?;
             Ok(false)
         }
-        Command::Distribute => unreachable!("handled before the release branch check"),
+        Command::Distribute | Command::Check => {
+            unreachable!("handled before the release branch check")
+        }
     }
 }
 
@@ -218,6 +228,7 @@ mod tests {
             (publish, true, failure(), "earlier=1\npublished=true\n"),
             (publish, false, failure(), "earlier=1\n"),
             (Command::Distribute, false, Ok(()), "earlier=1\n"),
+            (Command::Check, false, Ok(()), "earlier=1\n"),
         ] {
             let output = dir.path().join("output");
             std::fs::write(&output, "earlier=1\n").unwrap();

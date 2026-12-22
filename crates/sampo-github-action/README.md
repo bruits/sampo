@@ -111,6 +111,12 @@ With a [`[distribute]` section](https://github.com/bruits/sampo/blob/main/crates
 
 If another step or job creates the GitHub Releases, run the action again after it with `command: distribute`, on a checkout that has its tags (`fetch-depth: 0` or `fetch-tags: true`).
 
+### Checking pull requests
+
+With `command: check`, the action comments on a pull request with what its changesets would release, or says that it has none. Set `require-changeset` to `true` to also fail the job in that case. A malformed changeset always fails it.
+
+It needs its own workflow, which runs on `pull_request_target` to comment on pull requests from forks too. Copy the one in [Sampo's documentation](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#checking-pull-requests), which also says how to keep it safe.
+
 ### On Forgejo and Gitea Actions
 
 The action also runs on Forgejo (e.g. Codeberg) and Gitea, where it opens release PRs and creates releases on the instance the job runs on. Refer to it by its full URL:
@@ -168,7 +174,7 @@ These outputs can be used to gate subsequent steps, example:
 
 The action supports the following inputs:
 
-- `command`: `auto`, `release`, `publish`, or `distribute` (default: `auto`).
+- `command`: `auto`, `release`, `publish`, `distribute`, or `check` (default: `auto`).
 - `dry-run`: if `true`, simulates changes without writing or publishing (default: `false`).
 - `working-directory`: path to workspace root (defaults to `GITHUB_WORKSPACE`).
 - `cargo-token`: crates.io API token for Cargo packages; when set, exported as `CARGO_REGISTRY_TOKEN`.
@@ -191,6 +197,7 @@ The action supports the following inputs:
 - `release-assets`: comma or newline separated list of paths or glob patterns for pre-built artifacts to upload when creating GitHub releases. Use `=>` to rename matches (e.g. `dist/*.zip => my-tool.zip`). Placeholders `{{tag}}`, `{{crate}}`, and `{{version}}` are available.
 - `github-token`: GitHub token to create/update PRs (defaults to `GITHUB_TOKEN` env).
 - `commit-via-api`: if `true`, commit release and stabilize PRs through the GitHub API with `github-token`, so GitHub signs the commits as that token's identity, such as `GITHUB_TOKEN` or a GitHub App. Not available on Forgejo or Gitea (default: `false`).
+- `require-changeset`: if `true`, `check` fails when a pull request adds no changeset, except for the release PR (default: `false`).
 - `use-local-build`: if `true`, compile the local `sampo-github-action` binary instead of installing it with `cargo-binstall`.
 
 ## Development

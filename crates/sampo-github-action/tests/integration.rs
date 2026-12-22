@@ -1,8 +1,12 @@
 #[path = "../../sampo-core/tests/common/ci_run.rs"]
 mod ci_run;
+#[path = "../../sampo-core/tests/common/stand_in.rs"]
+mod stand_in;
 
 use ci_run::*;
 use rustc_hash::FxHashMap;
+use serde_json::json;
+use stand_in::OpenRequest;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -1751,4 +1755,59 @@ fn test_auto_mode_without_changesets_attempts_publish() {
     let outputs = parse_outputs(&output_file);
     assert_eq!(outputs.get("released").map(String::as_str), Some("false"));
     assert_eq!(outputs.get("published").map(String::as_str), Some("false"));
+}
+
+#[test]
+fn test_check_comments_on_the_pull_request_and_fails_only_when_asked() {
+    for flag in ["GITHUB_ACTIONS", "FORGEJO_ACTIONS", "GITEA_ACTIONS"] {
+        for (branch, require, succeeds, comments) in [
+            ("topic", "false", true, 1),
+            ("topic", "true", false, 1),
+            ("release/main", "true", true, 0),
+        ] {
+            let ws = TestWorkspace::new();
+            WorkspaceBuilder::new().with_git().build(&ws);
+            let request = OpenRequest {
+                branch,
+                ..OpenRequest::default()
+            };
+            let api = request.serve();
+            let files = TempDir::new().unwrap();
+            let event = files.path().join("event.json");
+            fs::write(
+                &event,
+                json!({ "pull_request": { "number": 7 } }).to_string(),
+            )
+            .unwrap();
+            let output = files.path().join("output");
+            let env_vars = [
+                ("GITHUB_WORKSPACE", ws.path().to_str().unwrap()),
+                (flag, "true"),
+                ("GITHUB_ACTIONS", "true"),
+                ("GITHUB_SERVER_URL", "https://git.example.com"),
+                ("GITHUB_API_URL", &api.url),
+                ("GITHUB_REPOSITORY", "owner/repo"),
+                ("GITHUB_EVENT_NAME", "pull_request_target"),
+                ("GITHUB_EVENT_PATH", event.to_str().unwrap()),
+                ("GITHUB_OUTPUT", output.to_str().unwrap()),
+                ("GITHUB_TOKEN", "token"),
+                ("INPUT_COMMAND", "check"),
+                ("INPUT_REQUIRE_CHANGESET", require),
+            ]
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+
+            let run = run_action(&[], &env_vars, ws.path());
+
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert_eq!(run.status.success(), succeeds, "{flag}: {stderr}");
+            assert_eq!(stderr.contains("adds no changeset"), !succeeds, "{stderr}");
+            let mut calls = api.calls();
+            calls.retain(|call| call == "POST /repos/owner/repo/issues/7/comments");
+            assert_eq!(calls.len(), comments, "{flag} {branch}");
+            // `released` and `published` are for the other commands.
+            assert!(!output.exists());
+        }
+    }
 }

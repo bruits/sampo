@@ -1,8 +1,8 @@
-//! A forge on a local port, shared by the tests of its client and those of `sampo ci`.
+//! A forge on a local port, shared by the tests of its client and those of the two front ends.
 #![allow(dead_code)]
 
 use sampo_core::{Forge, ForgeClient, ForgeKind, Token};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -147,4 +147,133 @@ pub fn not_found() -> (&'static str, String) {
 
 pub fn ok(body: impl Into<String>) -> (&'static str, String) {
     ("200 OK", body.into())
+}
+
+/// An open change request of `owner/repo`, whose number is 7 and last commit `c0ffee`.
+#[derive(Clone, Copy, Default)]
+pub struct OpenRequest {
+    pub branch: &'static str,
+    pub body: &'static str,
+    pub from_fork: bool,
+    /// The files it adds, as (path, content).
+    pub added: &'static [(&'static str, &'static str)],
+    pub refuses_comments: bool,
+}
+
+impl OpenRequest {
+    /// Serves it as each kind of forge does, with its comments, all by the account of the token.
+    pub fn serve(self) -> StandIn {
+        let comments = Mutex::new(Vec::<String>::new());
+        let head = if self.from_fork {
+            "ann/repo"
+        } else {
+            "owner/repo"
+        };
+        let encoded = |content: &str| json!({ "content": base64(content) });
+        let names = |entry: &dyn Fn(&str) -> Value| {
+            Value::from_iter(self.added.iter().map(|(path, _)| entry(path))).to_string()
+        };
+        let pull = json!({
+            "body": self.body,
+            "head": { "ref": self.branch, "sha": "c0ffee", "repo": { "full_name": head } },
+            "base": { "ref": "main", "repo": { "full_name": "owner/repo" } },
+        });
+        let merge_request = json!({
+            "description": self.body, "source_branch": self.branch, "target_branch": "main",
+            "sha": "c0ffee", "target_project_id": 1,
+            "source_project_id": if self.from_fork { 2 } else { 1 },
+        });
+        let files = names(&|path| json!({ "filename": path, "status": "added" }));
+        let diffs = names(&|path| {
+            json!({
+                "old_path": path, "new_path": path, "new_file": true, "renamed_file": false,
+            })
+        });
+
+        StandIn::serve_writes(move |_, request, body| {
+            // Where a forge found by its address alone serves its API.
+            let request = request.replacen(" /api/v1/", " /", 1);
+            let request = request
+                .replacen(
+                    "/projects/owner%2Frepo/merge_requests/7/diffs?",
+                    "DIFFS?",
+                    1,
+                )
+                .replacen(
+                    "/projects/owner%2Frepo/merge_requests/7/notes",
+                    "COMMENTS",
+                    1,
+                )
+                .replacen("/repos/owner/repo/issues/7/comments", "COMMENTS", 1)
+                .replacen("/repos/owner/repo/issues/comments", "COMMENTS", 1);
+            let (method, path) = request.split_once(' ').unwrap();
+            let mut comments = comments.lock().unwrap();
+            let author = json!({ "login": "sampo", "username": "sampo" });
+            let text = || {
+                let body: Value = serde_json::from_str(body).unwrap();
+                body["body"].as_str().unwrap().to_string()
+            };
+            match (method, path) {
+                ("GET", "/repos/owner/repo/pulls/7") => ok(pull.to_string()),
+                ("GET", "/projects/owner%2Frepo/merge_requests/7") => ok(merge_request.to_string()),
+                ("GET", _) if path.starts_with("DIFFS?") => ok(diffs.clone()),
+                ("GET", _) if path.starts_with("/repos/owner/repo/pulls/7/files?") => {
+                    ok(files.clone())
+                }
+                ("GET", _) if path.starts_with("COMMENTS?") => {
+                    let list = comments.iter().enumerate().map(|(id, body)| {
+                        json!({ "id": id, "body": body, "user": author, "author": author })
+                    });
+                    ok(Value::from_iter(list).to_string())
+                }
+                ("GET", "/user") => ok(author.to_string()),
+                ("POST", "/graphql") => ok(r#"{"data":{"viewer":{"login":"sampo"}}}"#),
+                ("POST" | "PATCH" | "PUT", _) if self.refuses_comments => (
+                    "403 Forbidden",
+                    r#"{"message":"Resource not accessible by integration"}"#.into(),
+                ),
+                ("POST", "COMMENTS") => {
+                    comments.push(text());
+                    (
+                        "201 Created",
+                        json!({ "id": comments.len() - 1 }).to_string(),
+                    )
+                }
+                ("PATCH" | "PUT", _) if path.starts_with("COMMENTS/") => {
+                    let id: usize = path["COMMENTS/".len()..].parse().unwrap();
+                    comments[id] = text();
+                    ok(json!({ "id": id }).to_string())
+                }
+                ("GET", _) => {
+                    let path = path.replace("%2F", "/");
+                    let path = path.strip_suffix("?ref=c0ffee").unwrap_or_default();
+                    let path = path
+                        .strip_prefix("/repos/owner/repo/contents/")
+                        .or_else(|| path.strip_prefix("/projects/owner/repo/repository/files/"));
+                    let added = self.added.iter().find(|(name, _)| Some(*name) == path);
+                    added.map_or_else(not_found, |(_, content)| ok(encoded(content).to_string()))
+                }
+                _ => not_found(),
+            }
+        })
+    }
+}
+
+pub fn base64(text: &str) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    text.as_bytes()
+        .chunks(3)
+        .flat_map(|chunk| {
+            let bits = (0..3).fold(0u32, |bits, i| {
+                bits << 8 | u32::from(*chunk.get(i).unwrap_or(&0))
+            });
+            (0..4).map(move |i| {
+                if i > chunk.len() {
+                    '='
+                } else {
+                    ALPHABET[(bits >> (18 - 6 * i) & 63) as usize] as char
+                }
+            })
+        })
+        .collect()
 }

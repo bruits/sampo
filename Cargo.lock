@@ -2202,6 +2202,7 @@ version = "0.25.0"
 dependencies = [
  "rustc-hash",
  "sampo-core",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

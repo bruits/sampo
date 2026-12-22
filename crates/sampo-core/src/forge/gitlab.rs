@@ -1,10 +1,11 @@
 //! GitLab's REST API (v4).
 
 use super::client::{
-    Asset, ChangeRequest, ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
-    ReleaseState, Repository, checked_sha256, with_query,
+    Asset, ChangeRequest, ChangeRequestDetails, Comment, ForgeClient, NewFile, Release,
+    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, checked_sha256,
+    decoded_text, with_query,
 };
-use crate::errors::{Result, SampoError};
+use crate::errors::Result;
 use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -21,7 +22,7 @@ struct MergeRequest {
     author: Option<Account>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Account {
     username: String,
 }
@@ -69,6 +70,30 @@ struct OpenMergeRequest {
     iid: u64,
     source_project_id: u64,
     target_project_id: u64,
+}
+
+#[derive(Deserialize)]
+struct MergeRequestAnswer {
+    description: Option<String>,
+    source_branch: String,
+    target_branch: String,
+    sha: String,
+    /// Null once the fork is deleted.
+    source_project_id: Option<u64>,
+    target_project_id: u64,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct Diff {
+    old_path: String,
+    new_path: String,
+    new_file: bool,
+    renamed_file: bool,
+}
+
+#[derive(Deserialize)]
+struct FileAnswer {
+    content: String,
 }
 
 #[derive(Deserialize)]
@@ -306,6 +331,130 @@ pub(super) fn ensure_merge_request(
     })
 }
 
+pub(super) fn merge_request(client: &ForgeClient, number: u64) -> Result<ChangeRequestDetails> {
+    let url = project_url(client, &["merge_requests", &number.to_string()])?;
+    let request: MergeRequestAnswer = client.json(url, "read the merge request")?;
+    Ok(ChangeRequestDetails {
+        head_branch: request.source_branch,
+        base_branch: request.target_branch,
+        head_commit: request.sha,
+        body: request.description.unwrap_or_default(),
+        from_fork: request.source_project_id != Some(request.target_project_id),
+    })
+}
+
+/// The job template has a variable of its own, because a protected `GITLAB_TOKEN` does not reach
+/// merge requests.
+const SET_COMMENT_TOKEN: &str = "Set GITLAB_TOKEN, or SAMPO_COMMENT_TOKEN with Sampo's job template, to a project, group, or personal access token with the api scope";
+
+pub(super) fn added_files(client: &ForgeClient, number: u64) -> Result<Vec<NewFile>> {
+    let url = project_url(client, &["merge_requests", &number.to_string(), "diffs"])?;
+    // GitLab shows it the merge request, and hides these.
+    let hint = client.has_job_token().then(|| {
+        format!("GitLab's CI_JOB_TOKEN cannot read the files of a merge request in a private project. {SET_COMMENT_TOKEN}")
+    });
+    let diffs: Vec<Diff> =
+        client.every_page(&url, "list the files of the merge request", hint.as_deref())?;
+    Ok(diffs
+        .into_iter()
+        .filter(|diff| diff.new_file || diff.renamed_file)
+        .map(|diff| NewFile {
+            path: diff.new_path,
+            moved_from: diff.renamed_file.then_some(diff.old_path),
+        })
+        .collect())
+}
+
+pub(super) fn file_at(client: &ForgeClient, path: &str, commit: &str) -> Result<String> {
+    let action = format!("read {path:?} at {commit}");
+    let url = project_url(client, &["repository", "files", path])?;
+    let file: FileAnswer = client.json(with_query(url, &[("ref", commit)]), &action)?;
+    decoded_text(&file.content).map_err(|e| client.error(&action, e))
+}
+
+pub(super) fn check_comment_token(client: &ForgeClient) -> Result<()> {
+    if client.has_job_token() {
+        return Err(client.error(
+            "comment on the merge request",
+            format!("GitLab's CI_JOB_TOKEN cannot write comments. {SET_COMMENT_TOKEN}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `body` with every line that starts with a slash escaped, which Markdown shows as it was.
+/// GitLab runs `/approve` or `/merge` on its own line as the author of the comment, and the text
+/// can come from anyone who opens a merge request.
+pub(super) fn without_quick_actions(body: &str) -> String {
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<String> = body
+        .split('\n')
+        .map(|line| {
+            let text = line.trim_start();
+            if text.starts_with('/') {
+                format!("{}\\{text}", &line[..line.len() - text.len()])
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+pub(super) fn comments(client: &ForgeClient, number: u64) -> Result<Vec<Comment>> {
+    #[derive(Deserialize, PartialEq)]
+    struct Note {
+        id: u64,
+        author: Option<Account>,
+        body: String,
+    }
+
+    let url = project_url(client, &["merge_requests", &number.to_string(), "notes"])?;
+    let url = with_query(url, &[("activity_filter", "only_comments")]);
+    let notes: Vec<Note> =
+        client.every_page(&url, "list the comments of the merge request", None)?;
+    Ok(notes
+        .into_iter()
+        .map(|note| Comment {
+            id: note.id,
+            author: note.author.map(|author| author.username),
+            body: note.body,
+        })
+        .collect())
+}
+
+/// Updates the comment `id`, or creates one.
+pub(super) fn write_comment(
+    client: &ForgeClient,
+    number: u64,
+    id: Option<u64>,
+    body: &str,
+) -> Result<()> {
+    let number = number.to_string();
+    let notes = ["merge_requests", &number, "notes"];
+    let (method, url) = match id {
+        Some(id) => {
+            let id = id.to_string();
+            let segments: Vec<&str> = notes.into_iter().chain([id.as_str()]).collect();
+            (Method::PUT, project_url(client, &segments)?)
+        }
+        None => (Method::POST, project_url(client, &notes)?),
+    };
+    client
+        .write::<IgnoredAny>(
+            method,
+            url,
+            &json!({ "body": body }),
+            "comment on the merge request",
+        )
+        .map(drop)
+}
+
+pub(super) fn account(client: &ForgeClient) -> Result<String> {
+    let account: Account = client.json(client.api_url(["user"])?, "read whose token this is")?;
+    Ok(account.username)
+}
+
 /// A GitLab release has no draft state and no uploads of its own: its assets are links. The files
 /// go to the project's generic package registry first, and the release is created with a link to
 /// each, so it is never public without them.
@@ -445,18 +594,10 @@ pub(super) fn repository(client: &ForgeClient) -> Result<Repository> {
 
     let request = client.request(Method::GET, project_url(client, &[])?, ACTION)?;
     let response = client.answer(request, ACTION)?;
-    let is_refused = matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+    let hint = client.has_job_token().then_some(
+        "GitLab's CI_JOB_TOKEN cannot read the project: set GITLAB_TOKEN to an access token that can.",
     );
-    let project: Project = client.parsed(response, ACTION).map_err(|error| match error {
-        SampoError::Forge(message) if is_refused && client.has_job_token() => {
-            SampoError::Forge(format!(
-                "{message}. GitLab's CI_JOB_TOKEN cannot read the project: set GITLAB_TOKEN to an access token that can."
-            ))
-        }
-        error => error,
-    })?;
+    let project: Project = client.parsed_or_hint(response, ACTION, hint)?;
     Ok(Repository {
         web_url: project.web_url,
         description: project.description,

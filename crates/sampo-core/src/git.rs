@@ -78,6 +78,16 @@ pub fn current_branch() -> Result<String> {
     }
 }
 
+/// The branch the CI job or the checkout is on, whatever branch `SAMPO_RELEASE_BRANCH` says a
+/// release is for.
+pub(crate) fn job_branch() -> Option<String> {
+    let env = |name: &str| match name {
+        "SAMPO_RELEASE_BRANCH" => None,
+        name => std::env::var(name).ok(),
+    };
+    branch_from_env(&env).or_else(|| checked_out_branch(Path::new(".")).ok())
+}
+
 fn checked_out_branch(dir: &Path) -> Result<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])

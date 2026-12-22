@@ -30,6 +30,16 @@ fn options(command: &CiCommands) -> (Options, Option<&Path>) {
             };
             return (options, None);
         }
+        CiCommands::Check(args) => {
+            let options = Options {
+                command: Command::Check,
+                dry_run: args.dry_run,
+                pull_request: args.pr,
+                require_changeset: args.require,
+                ..Options::default()
+            };
+            return (options, None);
+        }
     };
 
     let mut options = Options {
@@ -114,6 +124,7 @@ mod tests {
             ("release", Command::Release),
             ("publish", Command::Publish),
             ("distribute", Command::Distribute),
+            ("check", Command::Check),
         ] {
             let options = parsed_options(&[name]);
             assert_eq!(options.command, command);
@@ -121,6 +132,7 @@ mod tests {
             assert_eq!(options.create_release, PackageFilter::None);
             assert_eq!(options.open_discussion, PackageFilter::None);
             assert_eq!(options.pr_branch, None);
+            assert!(options.pull_request.is_none() && !options.require_changeset);
             assert!(options.release_assets.is_empty());
             assert!(parsed_options(&[name, "--dry-run"]).dry_run);
         }
@@ -190,6 +202,15 @@ mod tests {
     }
 
     #[test]
+    fn check_takes_a_pull_or_merge_request() {
+        for flag in ["--pr", "--mr"] {
+            let options = parsed_options(&["check", flag, "12", "--require"]);
+            assert_eq!(options.pull_request, Some(12));
+            assert!(options.require_changeset);
+        }
+    }
+
+    #[test]
     fn a_flag_that_would_do_nothing_is_refused() {
         for args in [
             &["publish", "--release-assets", "a.zip"][..],
@@ -198,6 +219,8 @@ mod tests {
             &["publish", "--pr-branch", "next"],
             &["release", "--create-release"],
             &["distribute", "--output", "out.env"],
+            &["check", "--output", "out.env"],
+            &["check", "--pr", "main"],
             &["auto", "--pr-branch", ""],
             &[],
         ] {

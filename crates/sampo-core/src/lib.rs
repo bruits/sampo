@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod changeset;
+pub mod check;
 pub mod ci;
 pub mod config;
 pub mod distribute;
@@ -41,8 +42,9 @@ pub use filters::{
     wildcard_match,
 };
 pub use forge::{
-    Asset, ChangeRequest, Download, Forge, ForgeClient, ForgeKind, Release, ReleaseAsset,
-    ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, Token, TreeEntry, TreeSource,
+    Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, Forge, ForgeClient,
+    ForgeKind, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
+    Token, TreeEntry, TreeSource,
 };
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;

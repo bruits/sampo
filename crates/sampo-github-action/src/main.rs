@@ -58,6 +58,9 @@ fn options_from_inputs() -> Options {
             maven: words("INPUT_MAVEN_ARGS"),
             rubygems: words("INPUT_RUBYGEMS_ARGS"),
         },
+        // The runner names the PR.
+        pull_request: None,
+        require_changeset: env_flag("INPUT_REQUIRE_CHANGESET"),
     }
 }
 
@@ -91,6 +94,7 @@ fn parse_command(name: &str) -> Command {
         "release" => Command::Release,
         "publish" => Command::Publish,
         "distribute" => Command::Distribute,
+        "check" => Command::Check,
         _ => Command::Auto,
     }
 }
@@ -112,6 +116,7 @@ mod tests {
         assert_eq!(parse_command("auto"), Command::Auto);
         assert_eq!(parse_command("release"), Command::Release);
         assert_eq!(parse_command("publish"), Command::Publish);
+        assert_eq!(parse_command("check"), Command::Check);
         assert_eq!(parse_command("unknown"), Command::Auto);
     }
 

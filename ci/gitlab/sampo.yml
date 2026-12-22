@@ -1,4 +1,5 @@
 # Opens the release merge request of a project that uses Sampo, and publishes once it is merged.
+# Can also check that the other merge requests add a changeset.
 # Documentation: https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#gitlab-ci
 #
 # Needs GitLab 17.0 or later, and a GITLAB_TOKEN variable.
@@ -9,6 +10,10 @@ spec:
       description: "What the job runs: `auto` opens or updates the release merge request while changesets are pending and publishes otherwise, `publish` only publishes."
       default: auto
       options: [auto, publish]
+    check:
+      description: "Whether a second job looks for a changeset in merge requests: `none` for no job, `inform` to only say what it finds, `require` to fail without one."
+      default: none
+      options: [none, inform, require]
     create-release:
       description: "Which packages get a GitLab release for each new tag: `true` for all, `false` for none, or a comma-separated list of names."
       default: "true"
@@ -19,10 +24,10 @@ spec:
       description: "Other options of `sampo ci`, as written in a shell, such as `--pr-title \"Next release\"`."
       default: ""
     stage:
-      description: "Stage of the job."
+      description: "Stage of the jobs."
       default: deploy
     image:
-      description: "Image of the job. It needs git, the tools that publish your packages, and npm or Cargo to install Sampo. From npm, Sampo needs glibc 2.39 or later, as in `node:24-trixie`."
+      description: "Image of the jobs. It needs git, the tools that publish your packages, and npm or Cargo to install Sampo. From npm, Sampo needs glibc 2.39 or later, as in `node:24-trixie`."
       default: rust:1
     version:
       description: "Version of Sampo to install, such as `0.29.0`, or the latest when empty. Ignored when the image already has a `sampo` command."
@@ -45,7 +50,7 @@ sampo:
     SAMPO_CREATE_RELEASE: $[[ inputs.create-release ]]
     SAMPO_RELEASE_ASSETS: $[[ inputs.release-assets ]]
   script:
-    - |
+    - &install |
       if ! command -v sampo; then
         version="$[[ inputs.version ]]"
         prefix="$HOME/.local/share/sampo/${version:-latest}"
@@ -65,3 +70,28 @@ sampo:
     reports:
       # `released` and `published`, for the jobs of later stages.
       dotenv: sampo.env
+
+sampo-check:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && "$[[ inputs.check ]]" != "none"
+  # Waits for no other job, and never for a release: it is out of the `sampo` resource group.
+  needs: []
+  interruptible: true
+  variables:
+    # Without a token that reads the merge request, Sampo compares commits.
+    GIT_DEPTH: "0"
+    SAMPO_CHECK: $[[ inputs.check ]]
+  script:
+    - *install
+    - |
+      # GitLab keeps a protected GITLAB_TOKEN from merge requests, so the comment has its own.
+      if [ -n "${SAMPO_COMMENT_TOKEN:-}" ]; then
+        export GITLAB_TOKEN="$SAMPO_COMMENT_TOKEN"
+      fi
+      if [ "$SAMPO_CHECK" = require ]; then
+        sampo ci check --require
+      else
+        sampo ci check
+      fi

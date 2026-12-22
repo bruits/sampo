@@ -11,10 +11,10 @@ use ci_run::*;
 use git_server::GitServer;
 use serde_json::json;
 use serde_yaml::Value;
-use stand_in::{StandIn, not_found, ok};
+use stand_in::{OpenRequest, StandIn, not_found, ok};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -78,9 +78,13 @@ impl Runner {
         command: &mut Command,
         env: &[(&str, &str)],
     ) -> Output {
+        self.run_in(ws.path(), command, env)
+    }
+
+    fn run_in(&self, dir: &Path, command: &mut Command, env: &[(&str, &str)]) -> Output {
         let path = std::env::var("PATH").unwrap();
         command
-            .current_dir(ws.path())
+            .current_dir(dir)
             .env_clear()
             .env("HOME", self.home.path())
             .env(
@@ -364,7 +368,7 @@ fn persist_header(ws: &TestWorkspace, server: &GitServer, credentials: &str) {
         &[
             "config",
             &format!("http.{}/.extraheader", server.url),
-            &format!("AUTHORIZATION: basic {}", git_server::base64(credentials)),
+            &format!("AUTHORIZATION: basic {}", stand_in::base64(credentials)),
         ],
     );
 }
@@ -681,7 +685,7 @@ fn a_tap_and_its_token_stay_on_the_configured_forge() {
 const JOB_TOKEN: &str = "j0b-secret";
 const ACCESS_TOKEN: &str = "glpat-secret";
 
-/// The job template of `ci/gitlab`, with its default inputs unless `inputs` say otherwise.
+/// A job of the template in `ci/gitlab`, with its default inputs unless `inputs` say otherwise.
 struct Template {
     inputs: serde_yaml::Mapping,
     job: Value,
@@ -689,7 +693,12 @@ struct Template {
 }
 
 impl Template {
+    /// The job that releases.
     fn new(inputs: &[(&str, &str)]) -> Self {
+        Self::job("sampo", inputs)
+    }
+
+    fn job(name: &str, inputs: &[(&str, &str)]) -> Self {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ci/gitlab/sampo.yml");
         let text = fs::read_to_string(path).unwrap();
         let (header, body) = text.split_once("\n---\n").unwrap();
@@ -711,7 +720,7 @@ impl Template {
             .collect();
         Self {
             inputs: declared,
-            job: body["sampo"].clone(),
+            job: body[name].clone(),
             values,
         }
     }
@@ -1140,4 +1149,855 @@ fn the_gitlab_template_installs_the_latest_version_or_a_pinned_one() {
         assert_eq!(installs, install.as_slice());
         assert!(run.starts_with("sampo ci auto "), "{log}");
     }
+}
+
+const CHANGESET: (&str, &str) = (
+    ".sampo/changesets/topic.md",
+    "---\ncargo/foo: minor\n---\n\nAdded a flag.\n",
+);
+const MALFORMED: (&str, &str) = (".sampo/changesets/broken.md", "Added a flag.\n");
+const PREVIEW: &str =
+    "## foo (Cargo) — minor version bump\n\n### Minor changes\n\n- Added a flag.\n";
+const MISSING: &str = "No changeset detected";
+
+/// A branch `topic` of a repository with changesets of its own, which adds `files` and whose
+/// target has moved on since.
+fn topic(files: &[(&str, &str)]) -> TestWorkspace {
+    let ws = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&ws);
+    git(ws.path(), &["branch", "-M", "main"]);
+    git(ws.path(), &["branch", "topic"]);
+    ws.write_file(
+        ".sampo/changesets/later.md",
+        &CHANGESET.1.replace("a flag", "a thing of another PR"),
+    );
+    commit(&ws);
+    git(ws.path(), &["checkout", "--quiet", "topic"]);
+    ws.write_file("src/topic.rs", "");
+    for (path, content) in files {
+        ws.write_file(path, content);
+    }
+    commit(&ws);
+    git(ws.path(), &["checkout", "--quiet", "--detach"]);
+    ws
+}
+
+fn commit(ws: &TestWorkspace) {
+    git(ws.path(), &["add", "."]);
+    git(ws.path(), &["commit", "--quiet", "-m", "Change"]);
+}
+
+fn revision(ws: &TestWorkspace, name: &str) -> String {
+    let output = Command::new("git")
+        .args(["rev-parse", name])
+        .current_dir(ws.path())
+        .output()
+        .unwrap();
+    assert_success(&output);
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+/// A job of GitHub, Forgejo, or Gitea Actions, whichever `flag` says, for the pull request 7.
+struct PullRequestJob {
+    event: TempDir,
+    flag: &'static str,
+    trigger: &'static str,
+}
+
+impl PullRequestJob {
+    fn new(flag: &'static str, trigger: &'static str, request: OpenRequest) -> Self {
+        let event = TempDir::new().unwrap();
+        let head = if request.from_fork {
+            "ann/repo"
+        } else {
+            "owner/repo"
+        };
+        let payload = json!({ "number": 7, "pull_request": {
+            "number": 7,
+            "body": request.body,
+            // Not the last commit any more, once someone has pushed again.
+            "head": { "ref": request.branch, "sha": "0ld", "repo": { "full_name": head } },
+            "base": { "ref": "main", "repo": { "full_name": "owner/repo" } },
+        }});
+        fs::write(event.path().join("event.json"), payload.to_string()).unwrap();
+        Self {
+            event,
+            flag,
+            trigger,
+        }
+    }
+
+    fn run(&self, ws: &TestWorkspace, args: &[&str], api: &str, token: Option<&str>) -> Output {
+        let event = self.event.path().join("event.json");
+        let mut env = vec![
+            (self.flag, "true"),
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", "https://git.example.com"),
+            ("GITHUB_API_URL", api),
+            ("GITHUB_REPOSITORY", "owner/repo"),
+            ("GITHUB_EVENT_NAME", self.trigger),
+            ("GITHUB_EVENT_PATH", event.to_str().unwrap()),
+        ];
+        env.extend(token.map(|token| ("GITHUB_TOKEN", token)));
+        let args = [&["check"], args].concat();
+        Runner::new().run(ws, &args, &env)
+    }
+}
+
+/// The merge request pipeline of `ws`, whose merge request is number 7.
+fn merge_request_env<'a>(
+    api: &'a str,
+    base: &'a str,
+    request: OpenRequest,
+) -> Vec<(&'static str, &'a str)> {
+    let (project, source) = if request.from_fork {
+        ("ann/repo", "2")
+    } else {
+        ("owner/repo", "1")
+    };
+    vec![
+        ("GITLAB_CI", "true"),
+        ("CI_SERVER_URL", "https://git.example.com"),
+        ("CI_API_V4_URL", api),
+        ("CI_PROJECT_PATH", project),
+        ("CI_JOB_TOKEN", "top-secret-job"),
+        ("CI_MERGE_REQUEST_IID", "7"),
+        ("CI_MERGE_REQUEST_PROJECT_PATH", "owner/repo"),
+        ("CI_MERGE_REQUEST_PROJECT_ID", "1"),
+        ("CI_MERGE_REQUEST_SOURCE_PROJECT_ID", source),
+        ("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", request.branch),
+        ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main"),
+        ("CI_MERGE_REQUEST_DESCRIPTION", request.body),
+        ("CI_MERGE_REQUEST_DIFF_BASE_SHA", base),
+    ]
+}
+
+#[test]
+fn check_comments_on_the_pull_request_of_the_job() {
+    for flag in ["GITHUB_ACTIONS", "FORGEJO_ACTIONS", "GITEA_ACTIONS"] {
+        for from_fork in [false, true] {
+            let request = OpenRequest {
+                branch: "topic",
+                from_fork,
+                added: &[CHANGESET, ("src/lib.rs", "")],
+                ..OpenRequest::default()
+            };
+            let api = request.serve();
+            // Such a job checks out the target branch.
+            let ws = topic(&[]);
+            git(ws.path(), &["checkout", "--quiet", "main"]);
+            let job = PullRequestJob::new(flag, "pull_request_target", request);
+
+            for said in ["new comment", "up to date"] {
+                let output = job.run(&ws, &["--require"], &api.url, Some("top-secret"));
+                assert_success(&output);
+                let stdout = stdout(&output);
+                assert!(
+                    stdout.contains(PREVIEW) && stdout.contains(said),
+                    "{stdout}"
+                );
+                assert!(!format!("{stdout}{}", stderr(&output)).contains("top-secret"));
+            }
+
+            let mut requests = api.requests();
+            assert!(requests.iter().all(|r| r.credentials.len() == 1));
+            requests.retain(|request| request.method == "POST" && request.path != "/graphql");
+            let [comment] = &requests[..] else {
+                panic!("{flag}: {requests:?}");
+            };
+            assert_eq!(comment.path, "/repos/owner/repo/issues/7/comments");
+            let body = comment.json()["body"].as_str().unwrap().to_string();
+            assert!(
+                body.starts_with("<!-- sampo-ci:changeset-check -->\n## 🧭 Changeset detected\n"),
+                "{body}"
+            );
+            assert_eq!(head(&ws), "main");
+        }
+    }
+}
+
+#[test]
+fn check_fails_without_a_changeset_only_when_asked() {
+    for (added, args, succeeds) in [
+        (&[][..], &[][..], true),
+        (&[], &["--require"], false),
+        (&[CHANGESET], &["--require"], true),
+        // It would stop the next release.
+        (&[MALFORMED], &[], false),
+        (&[CHANGESET, MALFORMED], &[], false),
+        // A release reads none of these.
+        (
+            &[(".sampo/changesets/old/a.md", CHANGESET.1)],
+            &["--require"],
+            false,
+        ),
+        (
+            &[(".sampo/changesets/a.txt", CHANGESET.1)],
+            &["--require"],
+            false,
+        ),
+    ] {
+        let request = OpenRequest {
+            branch: "topic",
+            added,
+            ..OpenRequest::default()
+        };
+        let api = request.serve();
+        let ws = topic(added);
+        let job = PullRequestJob::new("GITHUB_ACTIONS", "pull_request", request);
+        // Through the API, then from git.
+        for token in [Some("top-secret"), None] {
+            let output = job.run(&ws, args, &api.url, token);
+            let (stdout, stderr) = (stdout(&output), stderr(&output));
+            assert_eq!(
+                output.status.success(),
+                succeeds,
+                "{added:?} {args:?}: {stderr}"
+            );
+            assert_eq!(
+                stdout.contains(PREVIEW),
+                added.contains(&CHANGESET),
+                "{stdout}"
+            );
+            if added.contains(&MALFORMED) {
+                assert!(
+                    stdout.contains("`.sampo/changesets/broken.md`: "),
+                    "{stdout}"
+                );
+                assert!(stderr.contains("broken.md cannot be used"), "{stderr}");
+            } else if !succeeds {
+                assert_eq!(output.status.code(), Some(1));
+                assert!(
+                    stderr.contains("adds no changeset. Run `sampo add`"),
+                    "{stderr}"
+                );
+            }
+        }
+        // The failure is on the PR too.
+        assert_eq!(
+            writes(&api)
+                .iter()
+                .filter(|call| !call.contains("graphql"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn check_lets_a_release_through() {
+    const SIGNED: &str = "This PR was generated by [Sampo](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#any-ci). When";
+    for (branch, body, from_fork, passes) in [
+        ("release/main", "", false, true),
+        ("next", SIGNED, false, true),
+        ("release/main", SIGNED, true, false),
+    ] {
+        let request = OpenRequest {
+            branch,
+            body,
+            from_fork,
+            ..OpenRequest::default()
+        };
+        let api = request.serve();
+        let ws = topic(&[]);
+        let job = PullRequestJob::new("FORGEJO_ACTIONS", "pull_request", request);
+        let base = revision(&ws, "topic~1");
+        let gitlab = merge_request_env("http://127.0.0.1:9", &base, request);
+        for output in [
+            job.run(&ws, &["--require"], &api.url, Some("top-secret")),
+            job.run(&ws, &["--require"], &api.url, None),
+            Runner::new().run(&ws, &["check", "--require"], &gitlab),
+        ] {
+            assert_eq!(output.status.success(), passes, "{}", stderr(&output));
+            assert_eq!(stdout(&output).contains("This is a release PR"), passes);
+        }
+        assert_eq!(writes(&api).is_empty(), passes);
+    }
+
+    // A CI that says nothing of pull requests.
+    let ws = topic(&[]);
+    git(ws.path(), &["checkout", "--quiet", "-b", "release/main"]);
+    // This one names the branch to release from.
+    let target = ("SAMPO_RELEASE_BRANCH", "main");
+    let release_target = ("SAMPO_RELEASE_BRANCH", "release/1.x");
+    for (env, branch, passes) in [
+        (&[target][..], "release/main", true),
+        (
+            &[target, ("CI_COMMIT_BRANCH", "release/main")],
+            "topic~0",
+            true,
+        ),
+        (&[release_target], "topic", false),
+    ] {
+        git(ws.path(), &["checkout", "--quiet", branch]);
+        let output = Runner::new().run(&ws, &["check", "--require"], env);
+        assert_eq!(output.status.success(), passes, "{}", stderr(&output));
+        assert_eq!(stdout(&output).contains("This is a release PR"), passes);
+    }
+}
+
+#[test]
+fn check_tells_no_one_to_ignore_a_failure() {
+    let request = OpenRequest {
+        branch: "topic",
+        ..OpenRequest::default()
+    };
+    let broken = OpenRequest {
+        added: &[MALFORMED],
+        ..request
+    };
+    let ws = topic(&[]);
+    for (request, args, can_be_ignored) in [
+        (request, &[][..], true),
+        (request, &["--require"], false),
+        (broken, &[], false),
+    ] {
+        let api = request.serve();
+        let job = PullRequestJob::new("FORGEJO_ACTIONS", "pull_request", request);
+        let _ = job.run(&ws, args, &api.url, Some("top-secret"));
+        let comment = api.requests().into_iter().find(|r| r.method == "POST");
+        let comment = comment.unwrap().json()["body"].to_string();
+        assert!(comment.contains(MISSING));
+        assert_eq!(
+            comment.contains("you can ignore this message"),
+            can_be_ignored
+        );
+    }
+}
+
+/// Git refuses a checkout of another user, as in many containers. A check that went on would say
+/// that the changesets of a project in a subdirectory are missing.
+#[test]
+fn check_stops_when_git_refuses_the_checkout() {
+    let request = OpenRequest {
+        branch: "topic",
+        added: &[CHANGESET],
+        ..OpenRequest::default()
+    };
+    let api = request.serve();
+    let ws = topic(&[]);
+    let env = [
+        ("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1"),
+        ("FORGEJO_ACTIONS", "true"),
+        ("GITHUB_SERVER_URL", "https://git.example.com"),
+        ("GITHUB_API_URL", &api.url),
+        ("GITHUB_REPOSITORY", "owner/repo"),
+        ("GITHUB_TOKEN", "top-secret"),
+    ];
+    let output = Runner::new().run(&ws, &["check", "--pr", "7"], &env);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("dubious ownership"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(writes(&api).is_empty());
+}
+
+#[test]
+fn check_gives_its_answer_when_it_cannot_comment() {
+    let request = OpenRequest {
+        branch: "topic",
+        from_fork: true,
+        added: &[CHANGESET],
+        refuses_comments: true,
+        ..OpenRequest::default()
+    };
+    let api = request.serve();
+    let ws = topic(&[]);
+    let job = PullRequestJob::new("FORGEJO_ACTIONS", "pull_request", request);
+    let output = job.run(&ws, &["--require"], &api.url, Some("top-secret"));
+    assert_success(&output);
+    assert!(stdout(&output).contains(PREVIEW));
+    let stderr = stderr(&output);
+    let line = stderr
+        .lines()
+        .find(|line| line.contains("no comment"))
+        .unwrap();
+    assert!(line.contains("403 Forbidden"), "{stderr}");
+
+    let api = OpenRequest {
+        refuses_comments: false,
+        ..request
+    }
+    .serve();
+    let output = job.run(&ws, &["--dry-run"], &api.url, Some("top-secret"));
+    assert_success(&output);
+    assert!(stdout(&output).contains(PREVIEW));
+    assert!(writes(&api).is_empty());
+}
+
+/// Under `pull_request_target` the checkout says nothing of the pull request, and a check that
+/// read it would pass or fail for no reason.
+#[test]
+fn check_never_answers_from_another_checkout() {
+    const NO_TOKEN: &str =
+        "no token to read the PR on Gitea (owner/repo): set GITEA_TOKEN in the environment";
+    let request = OpenRequest {
+        branch: "topic",
+        ..OpenRequest::default()
+    };
+    let hidden = StandIn::serve(|_, _| not_found());
+    let ws = topic(&[CHANGESET]);
+    let target = PullRequestJob::new("GITEA_ACTIONS", "pull_request_target", request);
+    let own = PullRequestJob::new("GITEA_ACTIONS", "pull_request", request);
+    // The number asked for goes before the one of the job.
+    let output = own.run(
+        &ws,
+        &["--pr", "8"],
+        &request.serve().url,
+        Some("top-secret"),
+    );
+    assert!(
+        stderr(&output).contains("404 Not Found"),
+        "{}",
+        stderr(&output)
+    );
+    for (job, args, token, cause) in [
+        (&target, &[][..], Some("top-secret"), "404 Not Found"),
+        (&target, &[], None, NO_TOKEN),
+        (&own, &["--pr", "8"], None, NO_TOKEN),
+        (&own, &["--pr", "7"], None, NO_TOKEN),
+        (&own, &["--pr", "8"], Some("top-secret"), "404 Not Found"),
+    ] {
+        let output = job.run(&ws, args, &hidden.url, token);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(stderr(&output).contains(cause), "{}", stderr(&output));
+        assert!(!stdout(&output).contains("detected"));
+    }
+
+    // Its own pipeline has it checked out.
+    let output = own.run(&ws, &["--require"], &hidden.url, Some("top-secret"));
+    assert_success(&output);
+    assert!(stdout(&output).contains(PREVIEW));
+    assert!(stderr(&output).contains("reads the changesets from git"));
+}
+
+#[test]
+fn check_reads_git_without_a_number() {
+    let renamed = ".sampo/changesets/renamed.md";
+    let added = ".sampo/changesets/été.md";
+    let ws = topic(&[(added, CHANGESET.1)]);
+    fs::rename(
+        ws.file_path(".sampo/changesets/add-feature.md"),
+        ws.file_path(renamed),
+    )
+    .unwrap();
+    commit(&ws);
+    let run = |args: &[&str]| Runner::new().run(&ws, &[&["check"], args].concat(), &[]);
+
+    // What `main` got since, and a changeset the branch renames, are not its own.
+    let output = run(&["--require"]);
+    assert_success(&output);
+    assert_eq!(stdout(&output).matches("version bump").count(), 1);
+    assert!(stdout(&output).contains(PREVIEW), "{}", stdout(&output));
+    // One from another directory is, whatever git calls the move.
+    git(ws.path(), &["checkout", "--quiet", "main"]);
+    git(ws.path(), &["checkout", "--quiet", "-b", "moved"]);
+    ws.write_file(".changeset/a.md", CHANGESET.1);
+    commit(&ws);
+    git(ws.path(), &["branch", "-f", "main"]);
+    git(
+        ws.path(),
+        &["mv", ".changeset/a.md", ".sampo/changesets/a.md"],
+    );
+    commit(&ws);
+    assert_success(&run(&["--require"]));
+
+    git(ws.path(), &["checkout", "--quiet", "HEAD~1"]);
+    assert!(stdout(&run(&[])).contains(MISSING));
+    assert_eq!(run(&["--require"]).status.code(), Some(1));
+
+    git(ws.path(), &["branch", "-D", "main"]);
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("git fetch origin main"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A clone has its other branches under `origin` alone.
+#[test]
+fn check_reads_a_project_in_a_subdirectory_against_the_target_of_the_pull_request() {
+    let origin = topic(&[]);
+    git(
+        origin.path(),
+        &["checkout", "--quiet", "-b", "next", "topic"],
+    );
+    origin.write_file("app/.sampo/changesets/next.md", CHANGESET.1);
+    commit(&origin);
+    git(origin.path(), &["checkout", "--quiet", "-b", "feature"]);
+    origin.write_file("src/feature.rs", "");
+    commit(&origin);
+    let clone = TestWorkspace::new();
+    let url = origin.path().to_str().unwrap();
+    git(clone.path(), &["clone", "--quiet", url, "repo"]);
+    let project = clone.file_path("repo/app");
+
+    let check = |added: bool| {
+        // `next` holds a changeset of its own, which a comparison with `main` would count.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sampo"));
+        command.args(["ci", "check", "--require"]);
+        let runner = Runner::new();
+        let env = [
+            ("CI_COMMIT_PULL_REQUEST", "7"),
+            ("CI_COMMIT_SOURCE_BRANCH", "feature"),
+            ("CI_COMMIT_TARGET_BRANCH", "next"),
+        ];
+        let output = runner.run_in(&project, &mut command, &env);
+        assert_eq!(output.status.success(), added, "{}", stderr(&output));
+        assert_eq!(stdout(&output).contains(PREVIEW), added);
+    };
+    check(false);
+    clone.write_file("repo/app/.sampo/changesets/a.md", CHANGESET.1);
+    let repository = clone.file_path("repo");
+    git(&repository, &["add", "."]);
+    git(
+        &repository,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "Change",
+        ],
+    );
+    check(true);
+}
+
+#[test]
+fn check_refuses_a_shallow_clone_it_would_compare() {
+    let origin = topic(&[CHANGESET]);
+    git(origin.path(), &["checkout", "--quiet", "topic"]);
+    let clone = TempDir::new().unwrap();
+    let ws = TestWorkspace::new();
+    let url = format!("file://{}", origin.path().display());
+    git(
+        clone.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &url,
+            ws.path().to_str().unwrap(),
+        ],
+    );
+
+    let output = Runner::new().run(&ws, &["check"], &[]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("GIT_DEPTH: 0"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// Woodpecker names its forge in the configuration, and serves Forgejo's API from its address.
+#[test]
+fn check_finds_the_pull_request_of_woodpecker_or_of_the_flag() {
+    let request = OpenRequest {
+        branch: "topic",
+        added: &[CHANGESET],
+        ..OpenRequest::default()
+    };
+    for (args, number) in [(&["check"][..], "7"), (&["check", "--pr", "7"], "")] {
+        let api = request.serve();
+        let ws = topic(&[]);
+        let config = format!(
+            "[forge]\nkind = \"forgejo\"\nurl = \"{}\"\nrepository = \"owner/repo\"\n",
+            api.url
+        );
+        ws.write_file(".sampo/config.toml", &config);
+        let env = [
+            ("CI", "woodpecker"),
+            ("CI_PIPELINE_EVENT", "pull_request"),
+            ("CI_COMMIT_PULL_REQUEST", number),
+            ("CI_COMMIT_TARGET_BRANCH", "main"),
+            ("FORGEJO_TOKEN", "top-secret"),
+        ];
+        let output = Runner::new().run(&ws, args, &env);
+        assert_success(&output);
+        assert!(stdout(&output).contains(PREVIEW));
+        assert_eq!(
+            writes(&api),
+            ["POST /api/v1/repos/owner/repo/issues/7/comments"]
+        );
+    }
+}
+
+#[test]
+fn the_gitlab_template_checks_merge_requests_when_asked() {
+    for (check, added, token, succeeds) in [
+        ("require", &[CHANGESET][..], Some("top-secret"), true),
+        ("require", &[], Some("top-secret"), false),
+        ("inform", &[], Some("top-secret"), true),
+        // All a fork's pipeline has, and any whose GITLAB_TOKEN is protected.
+        ("require", &[CHANGESET], None, true),
+        ("require", &[], None, false),
+    ] {
+        for from_fork in [false, true] {
+            let request = OpenRequest {
+                branch: "topic",
+                from_fork,
+                added,
+                ..OpenRequest::default()
+            };
+            let api = request.serve();
+            let ws = topic(added);
+            let base = revision(&ws, "topic~1");
+            let template = Template::job("sampo-check", &[("check", check)]);
+            let variables = template.variables();
+            let mut env = merge_request_env(&api.url, &base, request);
+            env.extend(token.map(|token| ("SAMPO_COMMENT_TOKEN", token)));
+            env.extend(variables.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+
+            let runner = Runner::new();
+            let output = runner.run_script(&ws, &template.script(), &env);
+
+            assert_eq!(output.status.success(), succeeds, "{}", stderr(&output));
+            assert!(!runner.traces(&ws, &output).contains("top-secret"));
+            let expected: &[&str] = match token {
+                Some(_) => &["POST /projects/owner%2Frepo/merge_requests/7/notes"],
+                None => &[],
+            };
+            assert_eq!(writes(&api), expected);
+            assert_eq!(stderr(&output).contains("GITLAB_TOKEN"), token.is_none());
+        }
+    }
+}
+
+/// The comment goes to the merge request of the job, whatever else names a repository on GitHub.
+#[test]
+fn check_comments_on_gitlab_when_a_setting_or_the_remote_names_github() {
+    const SECTION: &str = "[github]\nrepository = \"upstream/repo\"\n";
+    let request = OpenRequest {
+        branch: "topic",
+        added: &[CHANGESET],
+        ..OpenRequest::default()
+    };
+    for (variable, config, remote) in [
+        (
+            "upstream/repo",
+            "",
+            "https://gitlab.example.com/owner/repo.git",
+        ),
+        ("", SECTION, "https://gitlab.example.com/owner/repo.git"),
+        ("", "", "https://github.com/upstream/repo.git"),
+        (
+            "upstream/repo",
+            SECTION,
+            "https://github.com/upstream/repo.git",
+        ),
+    ] {
+        let gitlab = request.serve();
+        let github = StandIn::serve_writes(|_, _, _| not_found());
+        let ws = topic(&[]);
+        git(ws.path(), &["remote", "add", "origin", remote]);
+        ws.write_file(".sampo/config.toml", config);
+        let base = revision(&ws, "topic~1");
+        let mut env = merge_request_env(&gitlab.url, &base, request);
+        env.extend([
+            ("GITLAB_TOKEN", ACCESS_TOKEN),
+            ("GITHUB_TOKEN", "github-secret"),
+            ("GITHUB_REPOSITORY", variable),
+            ("GITHUB_API_URL", &github.url),
+        ]);
+
+        let runner = Runner::new();
+        let output = runner.run(&ws, &["check", "--require"], &env);
+
+        assert_success(&output);
+        assert_eq!(
+            writes(&gitlab),
+            ["POST /projects/owner%2Frepo/merge_requests/7/notes"]
+        );
+        for request in gitlab.requests() {
+            assert_eq!(
+                request.credentials,
+                [format!("private-token: {ACCESS_TOKEN}")]
+            );
+            assert!(!request.body.contains("deprecated"), "{}", request.body);
+        }
+        assert!(github.requests().is_empty());
+        // Neither setting has a say here, so nothing asks to replace it.
+        let log = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(!log.contains("deprecated"), "{log}");
+        assert!(!runner.output_file().exists());
+    }
+}
+
+/// GitLab hides the changes of a private project from a job token.
+#[test]
+fn a_gitlab_job_token_checks_a_private_project_from_git() {
+    let request = OpenRequest {
+        branch: "topic",
+        ..OpenRequest::default()
+    };
+    let api = StandIn::serve(|_, path| match path {
+        "/projects/owner%2Frepo/merge_requests/7" => ok(r#"{
+            "source_branch": "topic", "target_branch": "main", "sha": "c0ffee",
+            "source_project_id": 1, "target_project_id": 1
+        }"#),
+        _ => not_found(),
+    });
+    let ws = topic(&[CHANGESET]);
+    let (base, source) = (revision(&ws, "topic~1"), revision(&ws, "topic"));
+    let mut env = merge_request_env(&api.url, &base, request);
+    let output = Runner::new().run(&ws, &["check", "--require"], &env);
+    assert_success(&output);
+    let log = stderr(&output);
+    assert!(log.contains("SAMPO_COMMENT_TOKEN"), "{log}");
+    assert!(
+        log.contains("scope. Sampo reads the changesets from git"),
+        "{log}"
+    );
+
+    // A merged results pipeline checks out the merge, with what the target got since.
+    git(ws.path(), &["merge", "--quiet", "--no-edit", "main"]);
+    env.push(("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA", &source));
+    let output = Runner::new().run(&ws, &["check"], &env);
+    assert_success(&output);
+    assert!(stdout(&output).contains(PREVIEW));
+    assert!(!stdout(&output).contains("another PR"));
+}
+
+#[test]
+fn the_check_of_the_gitlab_template_leaves_releases_alone() {
+    let check = Template::job("sampo-check", &[]);
+    let rules = check.job["rules"].as_sequence().unwrap();
+    assert_eq!(rules.len(), 1);
+    // Off by default.
+    assert_eq!(
+        check.interpolate(rules[0]["if"].as_str().unwrap()),
+        r#"$CI_PIPELINE_SOURCE == "merge_request_event" && "none" != "none""#
+    );
+    assert!(check.job.get("resource_group").is_none());
+    assert!(check.job.get("artifacts").is_none());
+    assert_eq!(check.job["needs"], Value::Sequence(Vec::new()));
+    // Both install Sampo alike.
+    assert_eq!(check.job["script"][0], Template::new(&[]).job["script"][0]);
+}
+
+/// Forgejo quotes the token it refuses.
+#[test]
+fn check_never_shows_a_token_the_forge_repeats() {
+    const REFUSED: &str = r#"{"message":"access token does not exist [sha: top-secret]"}"#;
+    let request = OpenRequest {
+        branch: "topic",
+        added: &[
+            (
+                ".sampo/changesets/valid.md",
+                "---\ncargo/foo: minor\n---\n\nAdded top-secret.\n",
+            ),
+            (".sampo/changesets/top-secret.md", "Malformed.\n"),
+        ],
+        ..OpenRequest::default()
+    };
+    let ws = topic(&[CHANGESET]);
+    let refusing = StandIn::serve(|_, _| ("401 Unauthorized", REFUSED.into()));
+    for (trigger, code) in [("pull_request_target", 1), ("pull_request", 0)] {
+        let job = PullRequestJob::new("FORGEJO_ACTIONS", trigger, request);
+        let output = job.run(&ws, &[], &refusing.url, Some("top-secret"));
+        assert_eq!(output.status.code(), Some(code));
+        let log = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(log.contains("[sha: ***]"), "{log}");
+        assert!(!log.contains("top-secret"), "{log}");
+    }
+
+    let api = request.serve();
+    let job = PullRequestJob::new("FORGEJO_ACTIONS", "pull_request_target", request);
+    let output = job.run(&ws, &[], &api.url, Some("top-secret"));
+    assert_eq!(output.status.code(), Some(1));
+    let comment = api.requests().into_iter().find(|r| r.method == "POST");
+    for text in [stdout(&output), comment.unwrap().body] {
+        assert!(text.contains("Added ***."), "{text}");
+        assert!(text.contains(".sampo/changesets/***.md"), "{text}");
+        assert!(!text.contains("top-secret"), "{text}");
+    }
+    let error = stderr(&output);
+    assert!(
+        error.contains(".sampo/changesets/***.md cannot be used"),
+        "{error}"
+    );
+    assert!(!error.contains("top-secret"), "{error}");
+}
+
+/// Runners obey some lines of a log, and the text comes from anyone.
+#[test]
+fn check_prints_no_command_a_runner_obeys() {
+    let request = OpenRequest {
+        branch: "topic",
+        from_fork: true,
+        added: &[(
+            ".sampo/changesets/a\n::error::b.md",
+            "---\ncargo/foo: minor\n---\n\nAdded.\n::set-output name=released::true\n\n  ##[add-mask]x\r::stop-commands::y\n",
+        )],
+        ..OpenRequest::default()
+    };
+    let ws = topic(request.added);
+    let api = request.serve();
+    let job = PullRequestJob::new("GITHUB_ACTIONS", "pull_request", request);
+    for token in [Some("top-secret"), None] {
+        let output = job.run(&ws, &[], &api.url, token);
+        let log = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(log.contains("set-output name=released"), "{log}");
+        assert!(!log.contains("##[") && !log.contains('\r'), "{log}");
+        assert!(
+            log.lines().all(|line| !line.trim_start().starts_with("::")),
+            "{log}"
+        );
+    }
+    // A path ends up in the errors.
+    const PATH: &str = ".sampo/changesets/a\n::error::##[add-mask]b.md";
+    let request = OpenRequest {
+        added: &[(PATH, "Malformed.\n")],
+        ..request
+    };
+    let ws = topic(request.added);
+    let api = request.serve();
+    for (trigger, token) in [
+        // The stand-in knows no such file.
+        ("pull_request_target", Some("top-secret")),
+        ("pull_request", Some("top-secret")),
+        ("pull_request", None),
+    ] {
+        let job = PullRequestJob::new("GITHUB_ACTIONS", trigger, request);
+        let output = job.run(&ws, &[], &api.url, token);
+        assert_eq!(output.status.code(), Some(1));
+        let log = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            log.contains("# #[add-mask]b.md") && !log.contains("##["),
+            "{log}"
+        );
+        assert!(
+            log.lines().all(|line| !line.trim_start().starts_with("::")),
+            "{log}"
+        );
+    }
+    // Git names it too, in the error on a submodule it cannot read as a file.
+    let ws = topic(&[]);
+    let module = format!("160000,{},{PATH}", revision(&ws, "HEAD"));
+    git(
+        ws.path(),
+        &["update-index", "--add", "--cacheinfo", &module],
+    );
+    git(ws.path(), &["commit", "--quiet", "-m", "Change"]);
+    let output = Runner::new().run(&ws, &["check"], &[]);
+    let log = stderr(&output);
+    assert!(log.contains("# #[add-mask]b.md"), "{log}");
+    assert!(log.lines().all(|line| !line.starts_with("::")), "{log}");
 }

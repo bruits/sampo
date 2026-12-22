@@ -178,7 +178,7 @@ impl Access {
         let Some((_, sent)) = authorization.split_once(' ') else {
             return Some("401 Unauthorized");
         };
-        let is_sent = |pair: &&String| base64(pair) == sent;
+        let is_sent = |pair: &&String| crate::stand_in::base64(pair) == sent;
         let writer = self.writers.iter().find(is_sent);
         let reader = self.readers.iter().find(is_sent);
         let name = writer
@@ -194,23 +194,4 @@ impl Access {
             (None, None) => Some("401 Unauthorized"),
         }
     }
-}
-
-pub fn base64(text: &str) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    text.as_bytes()
-        .chunks(3)
-        .flat_map(|chunk| {
-            let bits = (0..3).fold(0u32, |bits, i| {
-                bits << 8 | u32::from(*chunk.get(i).unwrap_or(&0))
-            });
-            (0..4).map(move |i| {
-                if i > chunk.len() {
-                    '='
-                } else {
-                    ALPHABET[(bits >> (18 - 6 * i) & 63) as usize] as char
-                }
-            })
-        })
-        .collect()
 }
