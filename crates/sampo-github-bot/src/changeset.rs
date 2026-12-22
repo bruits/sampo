@@ -322,6 +322,98 @@ mod tests {
     use super::*;
     use sampo_core::types::PackageKind;
 
+    /// The comment for a pull request that adds `files`, as (path, content).
+    fn comment(files: &[(&str, &str)]) -> String {
+        let files: Vec<ChangesetFile> = files
+            .iter()
+            .map(|(path, content)| ChangesetFile {
+                path: path.to_string(),
+                content: content.to_string(),
+            })
+            .collect();
+        let parsed = parse_changeset_files(&files);
+        if parsed.valid.is_empty() {
+            return build_missing_changeset_comment(&parsed.issues);
+        }
+        build_present_changeset_comment(&summarize_packages(&parsed.valid), &parsed.issues)
+    }
+
+    #[test]
+    fn the_whole_comment_is_pinned() {
+        const MISSING: &str = "\
+## ⚠️ No changeset detected
+
+No new `.sampo/changesets/*.md` files were detected in this PR. To add one:
+
+- run `sampo add`
+- follow the prompts to pick the affected packages and describe the change
+- commit the generated file to this pull request, and it will be detected automatically
+
+If this PR isn't supposed to introduce any changes (e.g., documentation updates), you can ignore this message.
+";
+        assert_eq!(comment(&[]), MISSING);
+
+        let first = (
+            ".sampo/changesets/first.md",
+            "---\ncargo/example: minor\nnpm/web: patch\n---\n\nAdded a flag.\n\nWith details.\n",
+        );
+        let second = (
+            ".sampo/changesets/second.md",
+            "---\ncargo/example: major\n---\n\nRemoved a flag.\n",
+        );
+        const PRESENT: &str = "\
+## 🧭 Changeset detected
+
+Merging this PR will release the following updates:
+
+## example (Cargo) — major version bump
+
+### Major changes
+
+- Removed a flag.
+
+### Minor changes
+
+- Added a flag.
+  
+  With details.
+
+## web (npm) — patch version bump
+
+### Patch changes
+
+- Added a flag.
+  
+  With details.
+
+";
+        assert_eq!(comment(&[first, second]), PRESENT);
+
+        let malformed = (".sampo/changesets/broken.md", "Fixed a bug.\n");
+        let tagged = (
+            ".sampo/changesets/tagged.md",
+            "---\ncargo/example: minor (Added)\n---\n\nAdded a flag.\n",
+        );
+        let empty = (
+            ".sampo/changesets/empty.md",
+            "---\ncargo/example: minor\n---\n\n",
+        );
+        const ISSUES: &str = "\
+Detected issues with these files:
+- `.sampo/changesets/broken.md`: Changeset error: Failed to parse changeset: missing front matter
+- `.sampo/changesets/tagged.md`: Changeset error: Unsupported change type 'minor (Added)' for package 'cargo/example'. Only 'patch', 'minor', and 'major' are supported. To use custom tags like 'minor (Added)', configure changesets.tags in .sampo/config.toml.
+- `.sampo/changesets/empty.md`: changeset missing package entries or summary message
+";
+        assert_eq!(
+            comment(&[malformed, tagged, empty]),
+            format!("{MISSING}{ISSUES}")
+        );
+        assert_eq!(
+            comment(&[malformed, first, tagged, second, empty]),
+            format!("{PRESENT}{ISSUES}")
+        );
+    }
+
     #[test]
     fn content_from_patch_extracts_new_file() {
         let patch = "\
