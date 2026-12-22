@@ -1,3 +1,4 @@
+use sampo_core::ForgeKind;
 use thiserror::Error;
 
 /// Canonical result type for the GitHub Action
@@ -19,8 +20,14 @@ pub enum ActionError {
     /// Tags or GitHub Releases that did not land, after trying all of them.
     #[error("Failed to finish the release:\n  - {}", .failures.join("\n  - "))]
     ReleaseIncomplete { failures: Vec<String> },
-    #[error("GitHub credentials not available: GITHUB_REPOSITORY and GITHUB_TOKEN must be set")]
-    GitHubCredentialsNotAvailable,
+    #[error(
+        "No repository or token to write with: the action needs GITHUB_REPOSITORY, which the runner sets, and a token in the github-token input or in GITHUB_TOKEN."
+    )]
+    CredentialsNotAvailable,
+    #[error(
+        "commit-via-api only works on GitHub, which signs the commits it creates through its API. {forge} has no equivalent, so remove the input to push the commits with git."
+    )]
+    CommitViaApiUnavailable { forge: ForgeKind },
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Sampo error: {0}")]

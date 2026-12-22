@@ -5,6 +5,7 @@
 //! another forge.
 
 mod client;
+mod github;
 mod gitlab;
 mod rest;
 
@@ -16,7 +17,11 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::Once;
 
-pub use client::{Asset, Download, ForgeClient, Release, Repository};
+pub use client::{
+    Asset, ChangeRequest, Download, ForgeClient, Release, ReleaseAsset, ReleaseOutcome,
+    ReleaseRequest, ReleaseState, Repository,
+};
+pub use github::{TreeEntry, TreeSource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeKind {
@@ -204,13 +209,26 @@ impl Forge {
     /// The forge of the repository checked out at `root`, or `None` when nothing names one. Warns
     /// on stderr, once per process, when a deprecated setting names it.
     pub fn resolve(root: &Path, config: &Config) -> Option<Self> {
-        static WARNING: Once = Once::new();
-        let (forge, deprecation) =
-            Self::resolve_from(config, &env_var, origin_url(root).as_deref())?;
-        if let Some(deprecation) = deprecation {
-            WARNING.call_once(|| eprintln!("Warning: {deprecation}"));
+        Self::resolve_from(config, &env_var, origin_url(root).as_deref()).map(warned)
+    }
+
+    /// The forge a CI run writes to. In a CI Sampo recognises, it is the job's own, whatever
+    /// `config`, `GITHUB_REPOSITORY` set by hand, or the `origin` remote say: those name the forge
+    /// changelogs link to, which can be the upstream of a fork, or the origin of a mirror. Any
+    /// other CI says nothing of its forge, so it is the one [`Self::resolve`] gives.
+    pub fn of_ci_run(root: &Path, config: &Config) -> Option<Self> {
+        Self::of_ci_run_from(config, &env_var, origin_url(root).as_deref()).map(warned)
+    }
+
+    fn of_ci_run_from(
+        config: &Config,
+        env: &dyn Fn(&str) -> Option<String>,
+        remote: Option<&str>,
+    ) -> Option<(Self, Option<Deprecation>)> {
+        if ForgeKind::of_ci(env).is_none() {
+            return Self::resolve_from(config, env, remote);
         }
-        Some(forge)
+        Self::detect(&ForgeConfig::default(), env, remote).map(|forge| (forge, None))
     }
 
     /// What [`Self::detect`] finds, unless the checkout names GitHub in a way Sampo has always
@@ -443,6 +461,18 @@ impl Forge {
         }
     }
 
+    pub fn release_url(&self, tag: &str) -> String {
+        let (instance, repository) = (&self.web_url, &self.repository);
+        match self.kind {
+            // The tag is one segment there, a slash included.
+            ForgeKind::GitLab => {
+                let tag = tag.replace('/', "%2F");
+                format!("{instance}/{repository}/-/releases/{tag}")
+            }
+            _ => format!("{instance}/{repository}/releases/tag/{tag}"),
+        }
+    }
+
     pub fn user_url(&self, login: &str) -> String {
         format!("{}/{login}", self.web_url)
     }
@@ -514,6 +544,15 @@ impl fmt::Display for Deprecation {
             self.web_url
         )
     }
+}
+
+/// The forge alone, once its warning is on stderr. A process prints one.
+fn warned((forge, deprecation): (Forge, Option<Deprecation>)) -> Forge {
+    static WARNING: Once = Once::new();
+    if let Some(deprecation) = deprecation {
+        WARNING.call_once(|| eprintln!("Warning: {deprecation}"));
+    }
+    forge
 }
 
 fn env_var(name: &str) -> Option<String> {
@@ -1181,6 +1220,67 @@ mod tests {
                 forge.unwrap().commit_url("abc"),
                 "https://github.com/owner/repo/commit/abc"
             );
+        }
+    }
+
+    #[test]
+    fn a_ci_run_writes_to_its_jobs_forge() {
+        let configs = [
+            detected(),
+            github_section("upstream/repo"),
+            forge_section(
+                ForgeKind::GitLab,
+                Some("https://gitlab.example.com"),
+                Some("upstream/repo"),
+            ),
+        ];
+        let written = |config: &Config, env: &[(&str, &str)], remote| {
+            let env = |name: &str| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            };
+            Forge::of_ci_run_from(config, &env, remote)
+                .map(|(forge, deprecation)| (forge, deprecation.map(|it| it.to_string())))
+        };
+        let instance = "https://git.example.com";
+        for (flag, kind) in [
+            ("GITHUB_ACTIONS", ForgeKind::GitHub),
+            ("FORGEJO_ACTIONS", ForgeKind::Forgejo),
+            ("GITEA_ACTIONS", ForgeKind::Gitea),
+            ("GITLAB_CI", ForgeKind::GitLab),
+        ] {
+            let [web_var, _, repository_var] = kind.ci_variables();
+            let mut job = vec![
+                (flag, "true"),
+                (web_var, instance),
+                (repository_var, "fork/repo"),
+            ];
+            if kind == ForgeKind::GitLab {
+                job.push(("GITHUB_REPOSITORY", "upstream/repo"));
+            }
+            for config in &configs {
+                for remote in [None, Some("git@github.com:upstream/repo.git")] {
+                    let (forge, deprecation) = written(config, &job, remote).unwrap();
+                    assert_eq!(
+                        (forge.kind, &*forge.web_url, &*forge.repository),
+                        (kind, instance, "fork/repo"),
+                        "{flag} {remote:?}"
+                    );
+                    assert_eq!(deprecation, None);
+                }
+            }
+        }
+
+        // Any other CI, or a shell on a server.
+        let remote = Some("git@codeberg.org:fork/repo.git");
+        for env in [&[][..], &[("GITHUB_REPOSITORY", "upstream/repo")]] {
+            for config in &configs {
+                assert_eq!(
+                    written(config, env, remote),
+                    resolve_with_warning(config, env, remote)
+                );
+            }
         }
     }
 

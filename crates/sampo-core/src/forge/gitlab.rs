@@ -1,9 +1,15 @@
 //! GitLab's REST API (v4).
 
-use super::client::{Asset, ForgeClient, Release, Repository, checked_sha256, with_query};
+use super::client::{
+    Asset, ChangeRequest, ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
+    ReleaseState, Repository, checked_sha256, with_query,
+};
 use crate::errors::Result;
-use reqwest::{StatusCode, Url};
+use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const PER_PAGE: usize = 100;
@@ -56,6 +62,18 @@ struct PackageFile {
 struct Project {
     web_url: String,
     description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenMergeRequest {
+    iid: u64,
+    source_project_id: u64,
+    target_project_id: u64,
+}
+
+#[derive(Deserialize)]
+struct MergeRequestPage {
+    web_url: String,
 }
 
 /// A URL under the project, which goes in as one segment: `group/subgroup/project` becomes
@@ -227,6 +245,194 @@ fn package_digests(
         }
     }
     Ok(digests)
+}
+
+pub(super) fn ensure_merge_request(
+    client: &ForgeClient,
+    head: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+) -> Result<ChangeRequest> {
+    if client.has_job_token() {
+        return Err(client.error(
+            "open the merge request",
+            "GitLab's CI_JOB_TOKEN cannot write merge requests. Set GITLAB_TOKEN to a project, group, or personal access token with the api scope",
+        ));
+    }
+
+    let merge_requests = project_url(client, &["merge_requests"])?;
+    let open = with_query(
+        merge_requests.clone(),
+        &[
+            ("state", "opened"),
+            ("source_branch", head),
+            ("target_branch", base),
+            ("per_page", &PER_PAGE.to_string()),
+        ],
+    );
+    let open: Vec<OpenMergeRequest> = client.json(open, "list the open merge requests")?;
+    // A fork's merge request can share both branch names.
+    let existing = open
+        .iter()
+        .find(|request| request.source_project_id == request.target_project_id);
+    let merge_request: MergeRequestPage = match existing {
+        Some(existing) => client.write(
+            Method::PUT,
+            project_url(client, &["merge_requests", &existing.iid.to_string()])?,
+            &json!({ "title": title, "description": body }),
+            "update the merge request",
+        )?,
+        None => client.write(
+            Method::POST,
+            merge_requests,
+            &json!({
+                "title": title,
+                "description": body,
+                "source_branch": head,
+                "target_branch": base,
+            }),
+            "open the merge request",
+        )?,
+    };
+    Ok(ChangeRequest {
+        url: merge_request.web_url,
+        created: existing.is_none(),
+    })
+}
+
+/// A GitLab release has no draft state and no uploads of its own: its assets are links. The files
+/// go to the project's generic package registry first, and the release is created with a link to
+/// each, so it is never public without them.
+pub(super) fn ensure_release(
+    client: &ForgeClient,
+    request: &ReleaseRequest<'_>,
+) -> Result<ReleaseOutcome> {
+    let release_url = project_url(client, &["releases", request.tag])?;
+    let existing: Option<ReleaseAnswer> = client.json_unless(
+        release_url,
+        "look for the release",
+        &[StatusCode::NOT_FOUND],
+    )?;
+
+    let mut links = Vec::new();
+    let (mut added, mut failed) = (Vec::new(), Vec::new());
+    for asset in request.assets {
+        let result = match &existing {
+            Some(release) => {
+                let mut linked = release.assets.links.iter();
+                if linked.any(|link| link.name == asset.name) {
+                    continue;
+                }
+                store_asset(client, request, asset)
+                    .and_then(|link| add_link(client, request, &link))
+            }
+            None => store_asset(client, request, asset).map(|link| links.push(link)),
+        };
+        match result {
+            Ok(()) => added.push(asset.name.clone()),
+            Err(error) => failed.push((asset.name.clone(), error)),
+        }
+    }
+
+    let state = if existing.is_some() {
+        ReleaseState::AlreadyPublished
+    } else if failed.is_empty() {
+        client.write::<IgnoredAny>(
+            Method::POST,
+            project_url(client, &["releases"])?,
+            &json!({
+                "tag_name": request.tag,
+                "name": request.tag,
+                "description": request.body,
+                "assets": { "links": links },
+            }),
+            "create the release",
+        )?;
+        ReleaseState::Published
+    } else {
+        ReleaseState::Unpublished
+    };
+    Ok(ReleaseOutcome {
+        state,
+        added,
+        failed,
+    })
+}
+
+/// Puts the file of an asset in the generic package registry unless it is there, and returns the
+/// link a release takes to it.
+fn store_asset(
+    client: &ForgeClient,
+    request: &ReleaseRequest<'_>,
+    asset: &ReleaseAsset,
+) -> Result<Value> {
+    const LOOK: &str = "look for a release asset";
+
+    let file = project_url(
+        client,
+        &[
+            "packages",
+            "generic",
+            &package_name(request.tag),
+            request.version,
+            &asset.name,
+        ],
+    )?;
+    // An earlier run may have stored the file and failed before linking it. A second upload would
+    // add another file of the same name, or fail where duplicates are refused.
+    let looked = client.answer(client.request(Method::HEAD, file.clone(), LOOK)?, LOOK)?;
+    match looked.status() {
+        StatusCode::NOT_FOUND => client.upload(Method::PUT, file.clone(), asset)?,
+        // With object storage, the file is a redirect away, which is not followed.
+        status if status.is_success() || status.is_redirection() => {}
+        status => return Err(client.error(LOOK, status)),
+    }
+    let mut link = json!({
+        "name": asset.name,
+        "url": file.as_str(),
+        "link_type": "package",
+    });
+    if is_link_path(&asset.name) {
+        // A stable address under the release: `…/releases/<tag>/downloads/<name>`.
+        link["direct_asset_path"] = format!("/{}", asset.name).into();
+    }
+    Ok(link)
+}
+
+/// Whether GitLab takes `/name` as the path of a release link. It refuses the whole release over
+/// a path with a character that a stored file may have, such as the `+` of build metadata.
+fn is_link_path(name: &str) -> bool {
+    (3..=127).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        && name.ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+fn add_link(client: &ForgeClient, request: &ReleaseRequest<'_>, link: &Value) -> Result<()> {
+    let url = project_url(client, &["releases", request.tag, "assets", "links"])?;
+    client
+        .write::<IgnoredAny>(Method::POST, url, link, "link a release asset")
+        .map(drop)
+}
+
+/// The generic package that holds the files of a release. It is named after the tag, since two
+/// packages of different ecosystems can share a name and a version. The registry takes fewer
+/// characters than a tag, so a digest keeps apart two tags that differ only by the others.
+fn package_name(tag: &str) -> String {
+    let name = tag.replace(
+        |c: char| !(c.is_ascii_alphanumeric() || "._-+".contains(c)),
+        "-",
+    );
+    if name == tag {
+        return name;
+    }
+    let digest: String = Sha256::digest(tag)[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}-{digest}", name.trim_matches('-'))
 }
 
 pub(super) fn repository(client: &ForgeClient) -> Result<Repository> {

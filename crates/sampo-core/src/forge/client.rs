@@ -1,8 +1,10 @@
+use super::github::{self, TreeEntry};
 use super::{Forge, ForgeKind, Token, gitlab, rest};
 use crate::Config;
-use crate::errors::{Result, SampoError};
+use crate::errors::{Result, SampoError, io_error_with_path};
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::{StatusCode, Url, header, redirect};
+use reqwest::{Method, StatusCode, Url, header, redirect};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -14,7 +16,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 /// An archive takes longer than an API answer.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_REDIRECTS: usize = 10;
 
 /// The published release of a tag.
@@ -50,6 +52,53 @@ pub struct Repository {
     pub homepage: Option<String>,
     /// An SPDX identifier.
     pub license: Option<String>,
+}
+
+/// A pull request, or a merge request on GitLab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRequest {
+    pub url: String,
+    /// False when an open one was updated.
+    pub created: bool,
+}
+
+/// The release a tag should end up with.
+#[derive(Debug, Clone)]
+pub struct ReleaseRequest<'a> {
+    pub tag: &'a str,
+    /// The version of the tag, which GitLab stores the assets under.
+    pub version: &'a str,
+    pub body: &'a str,
+    /// Ignored on GitLab, whose releases have no such flag.
+    pub prerelease: bool,
+    pub assets: &'a [ReleaseAsset],
+}
+
+/// A file to attach to a release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// What [`ForgeClient::ensure_release`] did.
+#[derive(Debug)]
+#[must_use = "an asset that failed is reported here"]
+pub struct ReleaseOutcome {
+    pub state: ReleaseState,
+    /// The assets this call added, by name.
+    pub added: Vec<String>,
+    /// The assets that could not be added, by name.
+    pub failed: Vec<(String, SampoError)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseState {
+    /// Kept from the public because an asset failed: a draft, or no release yet on GitLab.
+    Unpublished,
+    /// Made public by this call.
+    Published,
+    AlreadyPublished,
 }
 
 /// Talks to the API of one repository's forge.
@@ -123,6 +172,80 @@ impl ForgeClient {
         }
     }
 
+    /// Opens the pull request or merge request from `head` into `base`, or updates the open one.
+    pub fn ensure_change_request(
+        &self,
+        head: &str,
+        base: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<ChangeRequest> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::ensure_merge_request(self, head, base, title, body),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::ensure_pull_request(self, head, base, title, body)
+            }
+        }
+    }
+
+    /// Brings the release of a tag to its published state with every asset attached, whatever an
+    /// earlier run left. A new release is only public once all of them are. An asset that fails
+    /// does not stop the others, see [`ReleaseOutcome::failed`].
+    pub fn ensure_release(&self, request: &ReleaseRequest<'_>) -> Result<ReleaseOutcome> {
+        match self.forge.kind {
+            ForgeKind::GitLab => gitlab::ensure_release(self, request),
+            ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea => {
+                rest::ensure_release(self, request)
+            }
+        }
+    }
+
+    /// Opens a GitHub Discussion for the release of `tag`, in the category whose slug is
+    /// `category`, else in `announcements`, else in the first one. GitHub only.
+    pub fn announce_release(&self, tag: &str, body: &str, category: Option<&str>) -> Result<()> {
+        self.on_github("open a discussion")?;
+        github::open_discussion(self, tag, body, category)
+    }
+
+    /// Stores `content` as a git blob and returns its ID. Text goes inline in the tree instead,
+    /// as [`TreeSource::Content`](super::TreeSource::Content). GitHub only.
+    pub fn create_blob(&self, content: &[u8]) -> Result<String> {
+        self.on_github("create a git blob")?;
+        github::create_blob(self, content)
+    }
+
+    /// Commits `entries` on top of `parent`, whose tree is `base_tree`, and returns the commit
+    /// ID. GitHub signs a commit it creates this way as the token's identity, such as a GitHub
+    /// App. GitHub only.
+    ///
+    /// Git names a tree after its content, so the tree GitHub builds must be `local_tree`, the one
+    /// of the commit this recreates. If it is not, nothing is committed.
+    pub fn create_commit(
+        &self,
+        message: &str,
+        parent: &str,
+        base_tree: &str,
+        local_tree: &str,
+        entries: &[TreeEntry],
+    ) -> Result<String> {
+        self.on_github("create a git commit")?;
+        github::create_commit(self, message, parent, base_tree, local_tree, entries)
+    }
+
+    /// Points `branch` at `sha` in one update, creating the branch when it does not exist.
+    /// GitHub only.
+    pub fn force_branch(&self, branch: &str, sha: &str) -> Result<()> {
+        self.on_github("update a branch")?;
+        github::force_branch(self, branch, sha)
+    }
+
+    fn on_github(&self, action: &str) -> Result<()> {
+        match self.forge.kind {
+            ForgeKind::GitHub => Ok(()),
+            _ => Err(self.error(action, "only GitHub has this API")),
+        }
+    }
+
     /// Asked once per client.
     pub fn repository(&self) -> Result<&Repository> {
         if let Some(repository) = self.repository.get() {
@@ -191,7 +314,7 @@ impl ForgeClient {
                 .http(action)?
                 .get(url)
                 .header(header::ACCEPT, "application/octet-stream")
-                .timeout(DOWNLOAD_TIMEOUT);
+                .timeout(TRANSFER_TIMEOUT);
             let request = if on_instance {
                 self.authenticated(request)
             } else {
@@ -308,10 +431,50 @@ impl ForgeClient {
     }
 
     fn get(&self, url: Url, action: &str) -> Result<Response> {
-        let mut request = self.authenticated(self.http(action)?.get(url));
-        if self.forge.kind == ForgeKind::GitHub {
-            request = request.header(header::ACCEPT, "application/vnd.github+json");
-        }
+        self.answer(self.request(Method::GET, url, action)?, action)
+    }
+
+    /// Sends `payload` and reads the answer.
+    pub(super) fn write<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        payload: &impl Serialize,
+        action: &str,
+    ) -> Result<T> {
+        let request = self.request(method, url, action)?.json(payload);
+        self.parsed(self.answer(request, action)?, action)
+    }
+
+    /// Sends the file of `asset` to `url`.
+    pub(super) fn upload(&self, method: Method, url: Url, asset: &ReleaseAsset) -> Result<()> {
+        let action = "upload a release asset";
+        let file = File::open(&asset.path).map_err(|e| io_error_with_path(e, &asset.path))?;
+        let request = self
+            .request(method, url, action)?
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .timeout(TRANSFER_TIMEOUT)
+            .body(file);
+        self.send(request, action)
+    }
+
+    /// A request to the API, with what authenticates it.
+    pub(super) fn request(&self, method: Method, url: Url, action: &str) -> Result<RequestBuilder> {
+        let request = self.authenticated(self.http(action)?.request(method, url));
+        Ok(match self.forge.kind {
+            ForgeKind::GitHub => request.header(header::ACCEPT, "application/vnd.github+json"),
+            _ => request,
+        })
+    }
+
+    /// Sends a request whose answer says nothing more than its status.
+    pub(super) fn send(&self, request: RequestBuilder, action: &str) -> Result<()> {
+        self.successful(self.answer(request, action)?, action)
+            .map(drop)
+    }
+
+    /// The response to a request, whatever its status.
+    pub(super) fn answer(&self, request: RequestBuilder, action: &str) -> Result<Response> {
         request.send().map_err(|e| {
             if e.is_timeout() {
                 let _ = self.timed_out.set(());
@@ -320,7 +483,11 @@ impl ForgeClient {
         })
     }
 
-    fn parsed<T: DeserializeOwned>(&self, response: Response, action: &str) -> Result<T> {
+    pub(super) fn parsed<T: DeserializeOwned>(
+        &self,
+        response: Response,
+        action: &str,
+    ) -> Result<T> {
         self.successful(response, action)?
             .json()
             .map_err(|e| self.error(action, format!("unexpected response: {}", describe(e))))
@@ -357,6 +524,10 @@ impl ForgeClient {
             .pop_if_empty()
             .extend(segments);
         Ok(url)
+    }
+
+    pub(super) fn has_job_token(&self) -> bool {
+        matches!(self.token, Some(Token::GitLabJob(_)))
     }
 
     pub(super) fn error(&self, action: &str, cause: impl fmt::Display) -> SampoError {

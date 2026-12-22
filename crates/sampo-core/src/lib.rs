@@ -39,7 +39,10 @@ pub use filters::{
     filter_members, list_visible_packages, should_ignore_package, should_tag_unpublished,
     wildcard_match,
 };
-pub use forge::{Asset, Download, Forge, ForgeClient, ForgeKind, Release, Repository, Token};
+pub use forge::{
+    Asset, ChangeRequest, Download, Forge, ForgeClient, ForgeKind, Release, ReleaseAsset,
+    ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, Token, TreeEntry, TreeSource,
+};
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;
 pub use mirror::{mirror_parents, refuse_mirror_changesets, validate_mirrors};

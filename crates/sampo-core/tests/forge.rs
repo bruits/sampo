@@ -2,9 +2,13 @@
 //! from GitHub's documentation, Forgejo 17.0.4 and Gitea 28.5.0 run locally, and gitlab.com's
 //! public API.
 
-use sampo_core::{Asset, Forge, ForgeClient, ForgeKind, Repository, Token};
+use sampo_core::{
+    Asset, Forge, ForgeClient, ForgeKind, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
+    ReleaseState, Repository, Token, TreeEntry, TreeSource,
+};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
@@ -17,11 +21,19 @@ const KINDS: [ForgeKind; 4] = [
 
 #[derive(Debug, Clone, PartialEq)]
 struct Request {
+    method: String,
     /// `path?query`.
     path: String,
     /// The headers that carry a credential, as `name: value`.
     credentials: Vec<String>,
     accept: Vec<String>,
+    body: String,
+}
+
+impl Request {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
 }
 
 #[derive(Clone)]
@@ -34,6 +46,16 @@ impl StandIn {
     /// Serves `answer` on a local port. It is given the address of the stand-in and
     /// `path?query`, and returns a status with a body, or with the address to redirect to.
     fn serve(answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static) -> Self {
+        Self::serve_writes(move |url, request, _| {
+            let path = request.strip_prefix("GET ").expect(request);
+            answer(url, path)
+        })
+    }
+
+    /// Like [`Self::serve`], for `answer` to take `METHOD path?query` and the body.
+    fn serve_writes(
+        answer: impl Fn(&str, &str, &str) -> (&'static str, String) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stand_in = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
@@ -45,12 +67,15 @@ impl StandIn {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
+                let mut words = line.split(' ').map(str::to_string);
                 let mut request = Request {
-                    path: line.split(' ').nth(1).unwrap_or_default().to_string(),
+                    method: words.next().unwrap_or_default(),
+                    path: words.next().unwrap_or_default(),
                     credentials: Vec::new(),
                     accept: Vec::new(),
+                    body: String::new(),
                 };
-                assert!(line.starts_with("GET "), "{line}");
+                let mut length = 0;
                 loop {
                     let mut header = String::new();
                     if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
@@ -62,9 +87,16 @@ impl StandIn {
                         request.credentials.push(format!("{name}: {value}"));
                     } else if name == "accept" {
                         request.accept.push(value);
+                    } else if name == "content-length" {
+                        length = value.parse().unwrap();
                     }
                 }
-                let (status, body) = answer(&served.url, &request.path);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                request.body = String::from_utf8(body).unwrap();
+                let called = format!("{} {}", request.method, request.path);
+                let (status, body) = answer(&served.url, &called, &request.body);
+                assert!(request.method != "HEAD" || status.starts_with('3') || body.is_empty());
                 served.requests.lock().unwrap().push(request);
                 let (location, body) = if status.starts_with('3') {
                     (format!("Location: {body}\r\n"), String::new())
@@ -101,6 +133,14 @@ impl StandIn {
 
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// Each request as `METHOD path?query`.
+    fn calls(&self) -> Vec<String> {
+        let requests = self.requests().into_iter();
+        requests
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect()
     }
 
     fn paths(&self) -> Vec<String> {
@@ -752,16 +792,1052 @@ fn a_download_forgejo_does_not_find_names_the_token_to_set() {
     }
 }
 
+fn pull(number: u64, head: &str, base: &str, repository: &str) -> String {
+    format!(
+        r#"{{"number":{number},"html_url":"https://example.com/pulls/{number}","head":{{"ref":"{head}","repo":{{"full_name":"{repository}"}}}},"base":{{"ref":"{base}","repo":{{"full_name":"owner/repo"}}}}}}"#
+    )
+}
+
+/// Open pull requests that share the head or the base of the release's, but not both, or come
+/// from a fork, a deleted one included.
+fn other_pulls() -> String {
+    [
+        pull(1, "release/main", "main", "fork/repo"),
+        pull(3, "release/main", "next", "owner/repo"),
+        pull(4, "release/next", "main", "owner/repo"),
+        pull(5, "release/main", "main", "gone").replace(r#"{"full_name":"gone"}"#, "null"),
+    ]
+    .join(",")
+}
+
+/// What each forge answers to a duplicate pull request.
+fn duplicate_pull(kind: ForgeKind) -> (&'static str, String) {
+    match kind {
+        ForgeKind::GitHub => (
+            "422 Unprocessable Entity",
+            r#"{"message":"Validation Failed","errors":[{"message":"A pull request already exists for owner:release/main."}]}"#.into(),
+        ),
+        _ => (
+            "409 Conflict",
+            r#"{"message":"pull request already exists for these targets"}"#.into(),
+        ),
+    }
+}
+
+const REST: [ForgeKind; 3] = [ForgeKind::GitHub, ForgeKind::Forgejo, ForgeKind::Gitea];
+
+#[test]
+fn opens_a_pull_request_when_none_is_open() {
+    for kind in REST {
+        let forge = StandIn::serve_writes(|_, request, _| match request {
+            "POST /repos/owner/repo/pulls" => {
+                ("201 Created", pull(7, "release/main", "main", "owner/repo"))
+            }
+            _ => ok("[]"),
+        });
+        let change = forge
+            .client(kind, "owner/repo")
+            .ensure_change_request("release/main", "main", "Release", "\"notes\"\n")
+            .unwrap();
+        assert!(change.created);
+        assert_eq!(change.url, "https://example.com/pulls/7");
+        let requests = forge.requests();
+        assert_eq!(requests.len(), 2, "{:?}", forge.calls());
+        assert_eq!(
+            requests[1].json(),
+            json!({"title": "Release", "body": "\"notes\"\n", "head": "release/main", "base": "main"})
+        );
+        assert!(requests.iter().all(|r| r.credentials == [credential(kind)]));
+    }
+}
+
+#[test]
+fn a_duplicate_updates_only_the_matching_pull_request() {
+    // Gitea ignores the head filter, and Forgejo before 16.0 ignores both, so the list holds
+    // other pull requests and spans pages.
+    for kind in REST {
+        let forge = StandIn::serve_writes(move |_, request, _| match request {
+            r if r.starts_with("GET /repos/owner/repo/pulls?") => match r.rsplit_once("&page=") {
+                Some((_, "1")) => ok(format!("[{}]", other_pulls())),
+                Some((_, "2")) => ok(format!(
+                    "[{}]",
+                    pull(2, "release/main", "main", "owner/repo")
+                )),
+                _ => ok("[]"),
+            },
+            "POST /repos/owner/repo/pulls" => duplicate_pull(kind),
+            // Forgejo and Gitea answer an update with 201.
+            "PATCH /repos/owner/repo/pulls/2" => {
+                ("201 Created", pull(2, "release/main", "main", "owner/repo"))
+            }
+            _ => not_found(),
+        });
+        let change = forge
+            .client(kind, "owner/repo")
+            .ensure_change_request("release/main", "main", "title", "body")
+            .unwrap();
+        assert!(!change.created);
+        assert_eq!(change.url, "https://example.com/pulls/2");
+        let calls = forge.calls();
+        let head = match kind {
+            ForgeKind::GitHub => "head=owner%3Arelease%2Fmain&base=main",
+            _ => "head=release%2Fmain&base=main&base_branch=main",
+        };
+        assert!(
+            calls[0].contains("state=open&") && calls[0].contains(head),
+            "{calls:?}"
+        );
+        assert_eq!(calls[2..], ["PATCH /repos/owner/repo/pulls/2"]);
+        assert_eq!(
+            forge.requests()[2].json(),
+            json!({"title": "title", "body": "body"})
+        );
+    }
+}
+
+#[test]
+fn a_refused_pull_request_is_an_error_that_updates_no_other() {
+    for kind in REST {
+        for (refusal, wording) in [
+            (duplicate_pull(kind), "pull request already exists"),
+            (
+                ("409 Conflict", r#"{"message":"branch is locked"}"#.into()),
+                "branch is locked",
+            ),
+        ] {
+            let forge = StandIn::serve_writes(move |_, request, _| match request {
+                r if r.starts_with("GET ") && r.ends_with("&page=1") => {
+                    ok(format!("[{}]", other_pulls()))
+                }
+                r if r.starts_with("GET ") => ok("[]"),
+                _ => refusal.clone(),
+            });
+            let error = forge
+                .client(kind, "owner/repo")
+                .ensure_change_request("release/main", "main", "title", "body")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("failed to open the pull request") && error.contains(wording),
+                "{error}"
+            );
+            let calls = forge.calls();
+            assert_eq!(calls[2..], ["POST /repos/owner/repo/pulls"], "{calls:?}");
+        }
+    }
+}
+
+#[test]
+fn a_pull_request_forgejo_does_not_find_names_the_token_to_set() {
+    const HINT: &str = ". If this repository is private and the token is the job's own, set FORGEJO_TOKEN in the env of this step (github-token in the Action) to an access token that can write to the repository.";
+    for kind in REST {
+        for is_open in [true, false] {
+            for (status, with_token) in [
+                ("404 Not Found", true),
+                ("404 Not Found", false),
+                ("403 Forbidden", true),
+            ] {
+                let forge = StandIn::serve_writes(move |_, request, _| match request {
+                    r if r.starts_with("GET ") && r.ends_with("&page=1") && is_open => ok(format!(
+                        "[{}]",
+                        pull(2, "release/main", "main", "owner/repo")
+                    )),
+                    r if r.starts_with("GET ") => ok("[]"),
+                    _ => (status, r#"{"message":"Can't read pulls"}"#.into()),
+                });
+                let token = with_token.then(|| Token::Access("secret".into()));
+                let error = forge
+                    .client_with(kind, "owner/repo", token)
+                    .ensure_change_request("release/main", "main", "title", "body")
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("Can't read pulls"), "{error}");
+                let hinted = kind == ForgeKind::Forgejo && status == "404 Not Found" && with_token;
+                assert_eq!(error.ends_with(HINT), hinted, "{error}");
+                assert_eq!(error.contains("FORGEJO_TOKEN"), hinted, "{error}");
+            }
+        }
+    }
+}
+
+fn merge_request(iid: u64, source_project: u64) -> String {
+    format!(
+        r#"{{"iid":{iid},"web_url":"https://example.com/-/merge_requests/{iid}","source_project_id":{source_project},"target_project_id":1,"state":"opened"}}"#
+    )
+}
+
+#[test]
+fn gitlab_updates_its_own_merge_request_and_leaves_a_forks_alone() {
+    for own_is_open in [true, false] {
+        let forge = StandIn::serve_writes(move |_, request, _| match request {
+            "GET /projects/group%2Fsub%2Fproject/merge_requests?state=opened&source_branch=release%2Fmain&target_branch=main&per_page=100" =>
+            {
+                let own = if own_is_open {
+                    format!(",{}", merge_request(9, 1))
+                } else {
+                    String::new()
+                };
+                ok(format!("[{}{own}]", merge_request(8, 2)))
+            }
+            "PUT /projects/group%2Fsub%2Fproject/merge_requests/9" => ok(merge_request(9, 1)),
+            "POST /projects/group%2Fsub%2Fproject/merge_requests" => {
+                ("201 Created", merge_request(10, 1))
+            }
+            _ => not_found(),
+        });
+        let change = forge
+            .client(ForgeKind::GitLab, "group/sub/project")
+            .ensure_change_request("release/main", "main", "Release", "body")
+            .unwrap();
+        assert_eq!(change.created, !own_is_open);
+        let iid = if own_is_open { 9 } else { 10 };
+        assert_eq!(
+            change.url,
+            format!("https://example.com/-/merge_requests/{iid}")
+        );
+        let requests = forge.requests();
+        assert_eq!(requests.len(), 2);
+        let mut payload = json!({"title": "Release", "description": "body"});
+        if !own_is_open {
+            payload["source_branch"] = "release/main".into();
+            payload["target_branch"] = "main".into();
+        }
+        assert_eq!(requests[1].json(), payload);
+        assert_eq!(requests[1].credentials, [credential(ForgeKind::GitLab)]);
+    }
+}
+
+#[test]
+fn a_gitlab_job_token_is_refused_before_any_request() {
+    let forge = StandIn::serve_writes(|_, _, _| ok("[]"));
+    let token = Token::GitLabJob("secret".into());
+    let error = forge
+        .client_with(ForgeKind::GitLab, "group/project", Some(token))
+        .ensure_change_request("release/main", "main", "Release", "body")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("GITLAB_TOKEN"), "{error}");
+    assert!(forge.requests().is_empty());
+}
+
+/// Files whose content is their name.
+struct Files {
+    _dir: tempfile::TempDir,
+    assets: Vec<ReleaseAsset>,
+}
+
+fn files(names: &[&str]) -> Files {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = names
+        .iter()
+        .map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, name).unwrap();
+            ReleaseAsset {
+                name: name.to_string(),
+                path,
+            }
+        })
+        .collect();
+    Files { _dir: dir, assets }
+}
+
+const TAG: &str = "npm-@scope/demo-v1.2.3";
+
+fn ensure_release(client: &ForgeClient, assets: &[ReleaseAsset]) -> ReleaseOutcome {
+    client.ensure_release(&release_request(assets)).unwrap()
+}
+
+fn release_request(assets: &[ReleaseAsset]) -> ReleaseRequest<'_> {
+    ReleaseRequest {
+        tag: TAG,
+        version: "1.2.3",
+        body: "notes",
+        prerelease: true,
+        assets,
+    }
+}
+
+/// The release `5` of [`TAG`], as `kind` answers. Forgejo and Gitea give their assets no `state`.
+fn release_answer(kind: ForgeKind, url: &str, draft: bool, assets: &[(&str, &str)]) -> String {
+    let assets: Vec<Value> = assets
+        .iter()
+        .enumerate()
+        .map(|(id, (name, state))| match kind {
+            ForgeKind::GitHub => json!({"id": id, "name": name, "state": state}),
+            _ => json!({"id": id, "name": name, "size": 8, "uuid": "u"}),
+        })
+        .collect();
+    let upload_url = match kind {
+        ForgeKind::GitHub => format!("{url}/uploads/5/assets{{?name,label}}"),
+        _ => format!("{url}/repos/owner/repo/releases/5/assets"),
+    };
+    json!({
+        "id": 5, "tag_name": TAG, "html_url": "https://example.com/r",
+        "upload_url": upload_url, "draft": draft, "assets": assets,
+    })
+    .to_string()
+}
+
+const BY_TAG: &str = "GET /repos/owner/repo/releases/tags/npm-@scope%2Fdemo-v1.2.3";
+const LATEST: &str = "GET /repos/owner/repo/releases?per_page=100";
+const CREATE: &str = "POST /repos/owner/repo/releases";
+const PUBLISH: &str = "PATCH /repos/owner/repo/releases/5";
+
+fn upload(kind: ForgeKind, name: &str) -> String {
+    match kind {
+        ForgeKind::GitHub => format!("POST /uploads/5/assets?name={name}"),
+        _ => format!("POST /repos/owner/repo/releases/5/assets?name={name}"),
+    }
+}
+
+/// How `kind` is asked for a release: GitHub alone never returns a draft by tag.
+fn lookup(kind: ForgeKind) -> Vec<String> {
+    match kind {
+        ForgeKind::GitHub => vec![BY_TAG.into(), LATEST.into()],
+        _ => vec![BY_TAG.into()],
+    }
+}
+
+/// A forge that has the release of [`TAG`] as a draft or published, or none when `existing` is
+/// `None`. It refuses to take the asset `refused`.
+fn release_forge(kind: ForgeKind, existing: Option<(bool, &'static [(&str, &str)])>) -> StandIn {
+    StandIn::serve_writes(move |url, request, body| {
+        let release = existing.map(|(draft, assets)| release_answer(kind, url, draft, assets));
+        let draft = existing.is_some_and(|(draft, _)| draft);
+        match request {
+            BY_TAG => match release {
+                Some(release) if !(kind == ForgeKind::GitHub && draft) => ok(release),
+                _ => not_found(),
+            },
+            LATEST => ok(format!(
+                "[{}]",
+                release.filter(|_| draft).unwrap_or_default()
+            )),
+            CREATE if existing.is_none() => {
+                let draft = body.contains(r#""draft":true"#);
+                ("201 Created", release_answer(kind, url, draft, &[]))
+            }
+            PUBLISH => ok(release_answer(kind, url, false, &[])),
+            r if r.starts_with("DELETE /repos/owner/repo/releases/assets/") => {
+                ("204 No Content", String::new())
+            }
+            r if r.ends_with("?name=refused") => (
+                "500 Internal Server Error",
+                r#"{"message":"no space"}"#.into(),
+            ),
+            r if r.starts_with("POST ") && r.ends_with(&format!("?name={body}")) => {
+                ("201 Created", "{}".into())
+            }
+            _ => not_found(),
+        }
+    })
+}
+
+#[test]
+fn a_new_release_stays_a_draft_until_its_assets_are_up() {
+    for kind in REST {
+        let forge = release_forge(kind, None);
+        let files = files(&["a.tar.gz", "b.tar.gz"]);
+        let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+
+        assert_eq!(outcome.state, ReleaseState::Published);
+        assert_eq!(outcome.added, ["a.tar.gz", "b.tar.gz"]);
+        assert!(outcome.failed.is_empty());
+        let mut expected = lookup(kind);
+        expected.extend([
+            CREATE.into(),
+            upload(kind, "a.tar.gz"),
+            upload(kind, "b.tar.gz"),
+            PUBLISH.into(),
+        ]);
+        assert_eq!(forge.calls(), expected, "{kind}");
+        let requests = forge.requests();
+        let created = requests.iter().find(|r| r.method == "POST").unwrap();
+        assert_eq!(
+            created.json(),
+            json!({"tag_name": TAG, "name": TAG, "body": "notes", "draft": true, "prerelease": true})
+        );
+        assert_eq!(requests.last().unwrap().json(), json!({"draft": false}));
+        assert!(requests.iter().all(|r| r.credentials == [credential(kind)]));
+    }
+}
+
+#[test]
+fn a_new_release_without_assets_is_published_at_once() {
+    for kind in REST {
+        let forge = release_forge(kind, None);
+        let outcome = ensure_release(&forge.client(kind, "owner/repo"), &[]);
+        assert_eq!(outcome.state, ReleaseState::Published);
+        let mut expected = lookup(kind);
+        expected.push(CREATE.into());
+        assert_eq!(forge.calls(), expected, "{kind}");
+        assert_eq!(forge.requests().last().unwrap().json()["draft"], false);
+    }
+}
+
+#[test]
+fn an_existing_release_is_a_successful_rerun() {
+    for kind in REST {
+        let forge = release_forge(kind, Some((false, &[("a.tar.gz", "uploaded")])));
+        let client = forge.client(kind, "owner/repo");
+        let files = files(&["a.tar.gz"]);
+        for assets in [&files.assets[..], &[]] {
+            let outcome = ensure_release(&client, assets);
+            assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
+            assert!(outcome.added.is_empty() && outcome.failed.is_empty());
+        }
+        assert_eq!(forge.calls(), [BY_TAG, BY_TAG], "{kind}");
+    }
+}
+
+#[test]
+fn a_draft_is_published_even_without_assets_to_add() {
+    for kind in REST {
+        let forge = release_forge(kind, Some((true, &[("a.tar.gz", "uploaded")])));
+        let outcome = ensure_release(&forge.client(kind, "owner/repo"), &[]);
+        assert_eq!(outcome.state, ReleaseState::Published);
+        let mut expected = lookup(kind);
+        expected.push(PUBLISH.into());
+        assert_eq!(forge.calls(), expected, "{kind}");
+    }
+}
+
+#[test]
+fn a_rerun_uploads_only_what_is_missing() {
+    for kind in REST {
+        for draft in [true, false] {
+            let forge = release_forge(kind, Some((draft, &[("a.tar.gz", "uploaded")])));
+            let files = files(&["a.tar.gz", "b.tar.gz"]);
+            let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+
+            assert_eq!(outcome.added, ["b.tar.gz"]);
+            let mut expected = if draft {
+                lookup(kind)
+            } else {
+                vec![BY_TAG.into()]
+            };
+            expected.push(upload(kind, "b.tar.gz"));
+            if draft {
+                assert_eq!(outcome.state, ReleaseState::Published);
+                expected.push(PUBLISH.into());
+            } else {
+                assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
+            }
+            assert_eq!(forge.calls(), expected, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_half_uploaded_asset_is_replaced() {
+    let kind = ForgeKind::GitHub;
+    let forge = release_forge(
+        kind,
+        Some((true, &[("a.tar.gz", "uploaded"), ("b.tar.gz", "starter")])),
+    );
+    let files = files(&["a.tar.gz", "b.tar.gz"]);
+    let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+    assert_eq!(outcome.added, ["b.tar.gz"]);
+    assert_eq!(
+        forge.calls()[2..],
+        [
+            "DELETE /repos/owner/repo/releases/assets/1".to_string(),
+            upload(kind, "b.tar.gz"),
+            PUBLISH.into(),
+        ]
+    );
+}
+
+#[test]
+fn a_failed_asset_keeps_a_draft_and_stops_no_other() {
+    for kind in REST {
+        for draft in [true, false] {
+            let forge = release_forge(kind, Some((draft, &[])));
+            let mut files = files(&["refused", "b.tar.gz", "gone"]);
+            files.assets[2].path.push("missing");
+            let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+
+            assert_eq!(
+                outcome.state,
+                if draft {
+                    ReleaseState::Unpublished
+                } else {
+                    ReleaseState::AlreadyPublished
+                }
+            );
+            assert_eq!(outcome.added, ["b.tar.gz"]);
+            let [(refused, refusal), (gone, _)] = &outcome.failed[..] else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!((refused.as_str(), gone.as_str()), ("refused", "gone"));
+            assert!(refusal.to_string().contains("no space"), "{refusal}");
+            assert!(!forge.calls().contains(&PUBLISH.to_string()));
+        }
+    }
+}
+
+#[test]
+fn an_immutable_release_takes_no_more_assets() {
+    let forge = StandIn::serve_writes(|_, _, _| {
+        ok(r#"{"id":5,"tag_name":"v1","upload_url":"","draft":false,"immutable":true,"assets":[]}"#)
+    });
+    let files = files(&["a.tar.gz"]);
+    let error = forge
+        .client(ForgeKind::GitHub, "owner/repo")
+        .ensure_release(&release_request(&files.assets))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("published and immutable") && error.contains("'a.tar.gz'"),
+        "{error}"
+    );
+    assert_eq!(forge.calls(), [BY_TAG]);
+}
+
+#[test]
+fn a_refused_release_is_reported_as_it_is() {
+    for (kind, wording) in [
+        (ForgeKind::GitHub, "already_exists"),
+        (ForgeKind::Forgejo, "Release has no Tag"),
+        (ForgeKind::Gitea, "Release is has no Tag"),
+    ] {
+        let forge = StandIn::serve_writes(move |_, request, _| match request {
+            CREATE if kind == ForgeKind::GitHub => (
+                "422 Unprocessable Entity",
+                format!(r#"{{"errors":[{{"code":"{wording}"}}]}}"#),
+            ),
+            CREATE => ("409 Conflict", format!(r#"{{"message":"{wording}"}}"#)),
+            LATEST => ok("[]"),
+            _ => not_found(),
+        });
+        let error = forge
+            .client(kind, "owner/repo")
+            .ensure_release(&release_request(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(wording), "{error}");
+        assert_eq!(forge.calls().last().unwrap(), CREATE);
+    }
+}
+
+#[test]
+fn github_takes_uploads_on_another_domain_with_the_token() {
+    // `uploads.github.com`, named by the API.
+    let uploads = StandIn::serve_writes(|_, _, _| ("201 Created", "{}".into()));
+    let address = uploads.url.clone();
+    let forge = StandIn::serve_writes(move |_, request, _| match request {
+        BY_TAG => ok(release_answer(ForgeKind::GitHub, &address, false, &[])),
+        _ => not_found(),
+    });
+    let files = files(&["a.tar.gz"]);
+    let outcome = ensure_release(
+        &forge.client(ForgeKind::GitHub, "owner/repo"),
+        &files.assets,
+    );
+    assert_eq!(outcome.added, ["a.tar.gz"]);
+    let [upload] = &uploads.requests()[..] else {
+        panic!("{:?}", uploads.calls());
+    };
+    assert_eq!(upload.body, "a.tar.gz");
+    assert_eq!(upload.credentials, [credential(ForgeKind::GitHub)]);
+}
+
+const GITLAB_RELEASE: &str = "GET /projects/group%2Fproject/releases/npm-@scope%2Fdemo-v1.2.3";
+const GITLAB_CREATE: &str = "POST /projects/group%2Fproject/releases";
+
+/// [`TAG`] in the characters of the generic registry, with the start of its digest.
+fn stored_package() -> String {
+    format!("npm--scope-demo-v1.2.3-{}", &sha256(TAG)[..8])
+}
+
+fn gitlab_file(method: &str, name: &str) -> String {
+    let package = stored_package();
+    format!("{method} /projects/group%2Fproject/packages/generic/{package}/1.2.3/{name}")
+}
+
+#[test]
+fn gitlab_stores_the_assets_then_creates_the_release_with_its_links() {
+    let forge = StandIn::serve_writes(|_, request, body| match request {
+        // `a` was stored by an earlier run that failed before the release existed.
+        r if r == gitlab_file("HEAD", "a.tar.gz") => ok(""),
+        r if r.starts_with("HEAD ") => ("404 Not Found", String::new()),
+        r if r == gitlab_file("PUT", "b.tar.gz") && body == "b.tar.gz" => {
+            ("201 Created", r#"{"message":"201 Created"}"#.into())
+        }
+        GITLAB_CREATE => ("201 Created", "{}".into()),
+        _ => not_found(),
+    });
+    // Releases and packages are within the reach of a job token.
+    let token = Token::GitLabJob("secret".into());
+    let client = forge.client_with(ForgeKind::GitLab, "group/project", Some(token));
+    let files = files(&["a.tar.gz", "b.tar.gz"]);
+    let outcome = ensure_release(&client, &files.assets);
+
+    assert_eq!(outcome.state, ReleaseState::Published);
+    assert_eq!(outcome.added, ["a.tar.gz", "b.tar.gz"]);
+    assert_eq!(
+        forge.calls(),
+        [
+            GITLAB_RELEASE.to_string(),
+            gitlab_file("HEAD", "a.tar.gz"),
+            gitlab_file("HEAD", "b.tar.gz"),
+            gitlab_file("PUT", "b.tar.gz"),
+            GITLAB_CREATE.into(),
+        ]
+    );
+    let link = |name: &str| {
+        json!({
+            "name": name,
+            "url": gitlab_file(&forge.url, name).replace(' ', ""),
+            "direct_asset_path": format!("/{name}"),
+            "link_type": "package",
+        })
+    };
+    let requests = forge.requests();
+    assert_eq!(
+        requests.last().unwrap().json(),
+        json!({
+            "tag_name": TAG,
+            "name": TAG,
+            "description": "notes",
+            "assets": {"links": [link("a.tar.gz"), link("b.tar.gz")]},
+        })
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.credentials == ["job-token: secret"])
+    );
+}
+
+#[test]
+fn a_gitlab_release_is_read_back_with_the_digests_of_its_files() {
+    let links = Arc::new(Mutex::new(Value::Null));
+    let created = Arc::clone(&links);
+    let digest = sha256("a.tar.gz");
+    let listed = digest.clone();
+    let forge = StandIn::serve_writes(move |_, request, body| match request {
+        GITLAB_CREATE => {
+            let release: Value = serde_json::from_str(body).unwrap();
+            *created.lock().unwrap() = release["assets"].clone();
+            ("201 Created", "{}".into())
+        }
+        GITLAB_RELEASE => match &*created.lock().unwrap() {
+            Value::Null => not_found(),
+            assets => ok(json!({ "assets": assets }).to_string()),
+        },
+        r if r.starts_with("HEAD ") => ("404 Not Found", String::new()),
+        r if r.starts_with("PUT ") => ("201 Created", "{}".into()),
+        r if r.contains("/packages?") && r.contains(&stored_package()) => {
+            ok(json!([{"id": 2, "name": stored_package(), "version": "1.2.3"}]).to_string())
+        }
+        r if r.contains("/packages/2/package_files?") => ok(format!(
+            r#"[{{"file_name":"a.tar.gz","file_sha256":"{listed}"}}]"#
+        )),
+        _ => not_found(),
+    });
+    let client = forge.client(ForgeKind::GitLab, "group/project");
+    let files = files(&["a.tar.gz"]);
+    let first = ensure_release(&client, &files.assets);
+    assert_eq!(first.state, ReleaseState::Published);
+    let release = client.release(TAG).unwrap().unwrap();
+    assert_eq!(release.assets[0].name, "a.tar.gz");
+    assert_eq!(release.assets[0].sha256, Some(digest));
+
+    let rerun = ensure_release(&client, &files.assets);
+    assert_eq!(rerun.state, ReleaseState::AlreadyPublished);
+    assert!(rerun.added.is_empty());
+}
+
+#[test]
+fn gitlab_gives_a_link_no_path_that_it_would_refuse() {
+    let forge = StandIn::serve_writes(|_, request, _| match request {
+        GITLAB_RELEASE => not_found(),
+        r if r.starts_with("HEAD ") => ok(""),
+        _ => ("201 Created", "{}".into()),
+    });
+    let names = [
+        "cli-1.0.0+build.1.tar.gz",
+        "a~b.zip",
+        "a@b.zip",
+        "ab",
+        "cli-",
+        "cli.zip",
+    ];
+    let files = files(&names);
+    let client = forge.client(ForgeKind::GitLab, "group/project");
+    assert_eq!(ensure_release(&client, &files.assets).added, names);
+    let release = forge.requests().pop().unwrap().json();
+    let links = release["assets"]["links"].as_array().unwrap();
+    let paths: Vec<_> = links
+        .iter()
+        .filter_map(|link| link["direct_asset_path"].as_str())
+        .collect();
+    assert_eq!(links.len(), names.len());
+    assert_eq!(paths, ["/cli.zip"]);
+}
+
+#[test]
+fn gitlab_never_shares_a_file_between_two_releases() {
+    let forge = StandIn::serve_writes(|_, request, _| match request {
+        r if r.starts_with("GET ") => not_found(),
+        r if r.starts_with("HEAD ") => ("404 Not Found", String::new()),
+        _ => ("201 Created", "{}".into()),
+    });
+    let client = forge.client(ForgeKind::GitLab, "group/project");
+    let files = files(&["cli.tar.gz"]);
+    let tags = [
+        "cargo-cli-v1.0.0",
+        "npm-cli-v1.0.0",
+        "@scope/cli-v1.0.0",
+        "scope-cli-v1.0.0",
+    ];
+    for tag in tags {
+        let request = ReleaseRequest {
+            tag,
+            version: "1.0.0",
+            ..release_request(&files.assets)
+        };
+        assert!(client.ensure_release(&request).unwrap().failed.is_empty());
+    }
+    let mut stored = forge.calls();
+    stored.retain(|call| call.starts_with("PUT "));
+    assert!(stored[0].contains("/generic/cargo-cli-v1.0.0/1.0.0/cli.tar.gz"));
+    stored.sort();
+    stored.dedup();
+    assert_eq!(stored.len(), tags.len(), "{stored:?}");
+}
+
+#[test]
+fn gitlab_links_only_what_a_release_lacks() {
+    let forge = StandIn::serve_writes(|_, request, _| match request {
+        GITLAB_RELEASE => {
+            ok(r#"{"assets":{"links":[{"name":"a.tar.gz","url":"https://example.com/a"}]}}"#)
+        }
+        r if r.starts_with("HEAD ") => ("404 Not Found", String::new()),
+        r if r == gitlab_file("PUT", "refused") => ("403 Forbidden", "{}".into()),
+        r if r.starts_with("PUT ") || r.ends_with("/assets/links") => ("201 Created", "{}".into()),
+        _ => not_found(),
+    });
+    let files = files(&["a.tar.gz", "refused", "b.tar.gz"]);
+    let client = forge.client(ForgeKind::GitLab, "group/project");
+    let outcome = ensure_release(&client, &files.assets);
+    assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
+    assert_eq!(outcome.added, ["b.tar.gz"]);
+    assert_eq!(outcome.failed[0].0, "refused");
+    let requests = forge.requests();
+    assert_eq!(requests.len(), 6, "{:?}", forge.calls());
+    assert!(
+        requests[5]
+            .path
+            .ends_with("/releases/npm-@scope%2Fdemo-v1.2.3/assets/links")
+    );
+    assert_eq!(requests[5].json()["name"], "b.tar.gz");
+}
+
+#[test]
+fn a_gitlab_release_is_not_created_without_all_its_assets() {
+    let forge = StandIn::serve_writes(|_, request, _| match request {
+        r if r.starts_with("HEAD ") => ("404 Not Found", String::new()),
+        r if r == gitlab_file("PUT", "refused") => ("403 Forbidden", "{}".into()),
+        r if r.starts_with("PUT ") => ("201 Created", "{}".into()),
+        _ => not_found(),
+    });
+    let files = files(&["refused", "b.tar.gz"]);
+    let client = forge.client(ForgeKind::GitLab, "group/project");
+    let outcome = ensure_release(&client, &files.assets);
+    assert_eq!(outcome.state, ReleaseState::Unpublished);
+    assert_eq!(outcome.failed[0].0, "refused");
+    assert!(!forge.calls().contains(&GITLAB_CREATE.to_string()));
+}
+
+#[test]
+fn gitlab_tokens_stay_on_the_instance_when_a_file_is_in_object_storage() {
+    let storage = StandIn::serve_writes(|_, _, _| ok(""));
+    for token in [
+        Token::Access("secret".into()),
+        Token::GitLabJob("secret".into()),
+    ] {
+        let bucket = format!("{}/bucket/a.tar.gz?signature=s", storage.url);
+        let forge = StandIn::serve_writes(move |_, request, _| match request {
+            r if r.starts_with("HEAD ") => ("302 Found", bucket.clone()),
+            GITLAB_CREATE => ("201 Created", "{}".into()),
+            _ => not_found(),
+        });
+        let client = forge.client_with(ForgeKind::GitLab, "group/project", Some(token));
+        let files = files(&["a.tar.gz"]);
+        // The redirect says the file is stored: it is linked, and not uploaded again.
+        let outcome = ensure_release(&client, &files.assets);
+        assert_eq!(outcome.state, ReleaseState::Published);
+        assert_eq!(forge.calls().len(), 3, "{:?}", forge.calls());
+    }
+    assert!(storage.requests().is_empty());
+}
+
+/// A GitHub instance whose REST API is under `rest`, with GraphQL at `graphql`.
+fn discussions(
+    graphql: &'static str,
+    rest: &str,
+    categories: &'static str,
+) -> (StandIn, ForgeClient) {
+    let forge = StandIn::serve_writes(move |_, request, body| {
+        if request != format!("POST {graphql}") {
+            return not_found();
+        }
+        if body.contains("mutation") {
+            return ok(
+                r#"{"data":{"createDiscussion":{"discussion":{"url":"https://example.com/d"}}}}"#,
+            );
+        }
+        ok(format!(
+            r#"{{"data":{{"repository":{{"id":"R","discussionCategories":{{"nodes":[{categories}]}}}}}}}}"#
+        ))
+    });
+    let client = ForgeClient::new(
+        Forge {
+            kind: ForgeKind::GitHub,
+            web_url: forge.url.clone(),
+            api_url: format!("{}{rest}", forge.url),
+            repository: "owner/repo".into(),
+        },
+        Some(Token::Access("secret".into())),
+    );
+    (forge, client)
+}
+
+#[test]
+fn a_discussion_is_opened_on_the_instance_and_links_there() {
+    // GitHub.com, then an Enterprise Server.
+    for (graphql, rest) in [("/graphql", ""), ("/api/graphql", "/api/v3")] {
+        let (forge, client) = discussions(
+            graphql,
+            rest,
+            r#"{"id":"G","slug":"general"},{"id":"A","slug":"announcements"},{"id":"N","slug":"news"}"#,
+        );
+        for (wanted, category) in [(Some("news"), "N"), (Some("missing"), "A"), (None, "A")] {
+            client
+                .announce_release("demo-v1.0.0", "notes", wanted)
+                .unwrap();
+            let requests = forge.requests();
+            let [.., looked, opened] = &requests[..] else {
+                panic!("{requests:?}");
+            };
+            assert_eq!(
+                looked.json()["variables"],
+                json!({"owner": "owner", "name": "repo"})
+            );
+            assert_eq!(
+                opened.json()["variables"],
+                json!({
+                    "repositoryId": "R",
+                    "categoryId": category,
+                    "title": "Release demo-v1.0.0",
+                    "body": format!("notes\n\n—\nSee release page: {}/owner/repo/releases/tag/demo-v1.0.0", forge.url),
+                })
+            );
+            assert_eq!(opened.credentials, [credential(ForgeKind::GitHub)]);
+        }
+    }
+}
+
+#[test]
+fn a_discussion_that_cannot_open_says_why() {
+    let (_, client) = discussions("/graphql", "", "");
+    let error = client.announce_release("v1", "notes", None).unwrap_err();
+    assert!(
+        error.to_string().contains("no discussion category"),
+        "{error}"
+    );
+
+    for (answer, reason) in [
+        (not_found(), "disabled in the repository's settings"),
+        (("403 Forbidden", "{}".into()), "discussions: write"),
+        (
+            ok(
+                r#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#,
+            ),
+            "Could not resolve to a Repository",
+        ),
+    ] {
+        let forge = StandIn::serve_writes(move |_, _, _| answer.clone());
+        let client = forge.client(ForgeKind::GitHub, "owner/repo");
+        let error = client.announce_release("v1", "notes", None).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn force_branch_updates_a_branch_that_exists() {
+    let forge = StandIn::serve_writes(|_, _, _| ok("{}"));
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    client.force_branch("release/main", "abc").unwrap();
+    assert_eq!(
+        forge.calls(),
+        [
+            "GET /repos/owner/repo/git/ref/heads/release/main",
+            "PATCH /repos/owner/repo/git/refs/heads/release/main",
+        ]
+    );
+    assert_eq!(
+        forge.requests()[1].json(),
+        json!({"sha": "abc", "force": true})
+    );
+}
+
+#[test]
+fn force_branch_creates_a_branch_that_is_missing() {
+    let forge = StandIn::serve_writes(|_, request, _| match request {
+        "POST /repos/owner/repo/git/refs" => ("201 Created", "{}".into()),
+        _ => not_found(),
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    client.force_branch("release/main", "abc").unwrap();
+    assert_eq!(
+        forge.calls(),
+        [
+            "GET /repos/owner/repo/git/ref/heads/release/main",
+            "POST /repos/owner/repo/git/refs",
+        ]
+    );
+    assert_eq!(
+        forge.requests()[1].json(),
+        json!({"ref": "refs/heads/release/main", "sha": "abc"})
+    );
+}
+
+#[test]
+fn a_refused_branch_update_is_reported_as_it_is() {
+    let forge = StandIn::serve_writes(|_, request, _| {
+        if request.starts_with("GET ") {
+            return ok("{}");
+        }
+        (
+            "422 Unprocessable Entity",
+            r#"{"message":"Cannot force-push to this branch"}"#.into(),
+        )
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    let error = client.force_branch("release/main", "abc").unwrap_err();
+    assert!(error.to_string().contains("Cannot force-push"), "{error}");
+    assert_eq!(forge.requests().len(), 2);
+}
+
+#[test]
+fn a_failed_branch_lookup_writes_nothing() {
+    let forge = StandIn::serve_writes(|_, _, _| {
+        (
+            "403 Forbidden",
+            r#"{"message":"Resource not accessible"}"#.into(),
+        )
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    let error = client.force_branch("release/main", "abc").unwrap_err();
+    assert!(error.to_string().contains("Resource not accessible"));
+    assert_eq!(forge.requests().len(), 1);
+}
+
+#[test]
+fn create_commit_stops_when_github_builds_another_tree() {
+    let forge = StandIn::serve_writes(|_, _, _| ("201 Created", r#"{"sha":"remote"}"#.into()));
+    let error = forge
+        .client(ForgeKind::GitHub, "owner/repo")
+        .create_commit("message", "parent", "base", "local", &[])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("remote") && error.contains("local"),
+        "{error}"
+    );
+    assert_eq!(forge.calls(), ["POST /repos/owner/repo/git/trees"]);
+}
+
+#[test]
+fn create_commit_commits_the_tree_it_checked() {
+    let forge = StandIn::serve_writes(|_, request, _| {
+        let sha = request.rsplit('/').next().unwrap();
+        ("201 Created", format!(r#"{{"sha":"{sha}"}}"#))
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    let blob = client.create_blob(&[0xff, 0xfe, 0]).unwrap();
+    let entry = |path: &str, source| TreeEntry {
+        path: path.into(),
+        mode: "100644".into(),
+        kind: "blob",
+        source,
+    };
+    let content = "# Changelog\n".to_string();
+    let entries = [
+        entry("CHANGELOG.md", TreeSource::Content { content }),
+        entry("logo.png", TreeSource::Sha { sha: Some(blob) }),
+        entry(".sampo/changesets/done.md", TreeSource::Sha { sha: None }),
+    ];
+    let commit = client
+        .create_commit("message", "parent", "base", "trees", &entries)
+        .unwrap();
+    assert_eq!(commit, "commits");
+    let sent: Vec<Value> = forge.requests().iter().map(Request::json).collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"content": "//4A", "encoding": "base64"}),
+            // Text goes inline, and a deleted path has a null sha.
+            json!({
+                "base_tree": "base",
+                "tree": [
+                    {"path": "CHANGELOG.md", "mode": "100644", "type": "blob", "content": "# Changelog\n"},
+                    {"path": "logo.png", "mode": "100644", "type": "blob", "sha": "blobs"},
+                    {"path": ".sampo/changesets/done.md", "mode": "100644", "type": "blob", "sha": null},
+                ],
+            }),
+            json!({"message": "message", "tree": "trees", "parents": ["parent"]}),
+        ]
+    );
+}
+
+#[test]
+fn what_only_github_has_is_refused_elsewhere_before_any_request() {
+    for kind in [ForgeKind::GitLab, ForgeKind::Forgejo, ForgeKind::Gitea] {
+        let forge = StandIn::serve_writes(|_, _, _| ok("{}"));
+        let client = forge.client(kind, "owner/repo");
+        for error in [
+            client.announce_release("v1", "notes", None).unwrap_err(),
+            client.create_blob(b"").unwrap_err(),
+            client.create_commit("m", "p", "b", "l", &[]).unwrap_err(),
+            client.force_branch("main", "abc").unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("only GitHub"), "{error}");
+        }
+        assert!(forge.requests().is_empty());
+    }
+}
+
 /// Reads a real instance. `SAMPO_LIVE_FORGE` is `kind|web-url|repository|token|sha|login|tag`:
 /// `login` is the account expected behind the commit `sha`, and `tag` has a published release
 /// with at least one asset. An empty token reads anonymously, and an empty login expects none.
+///
+/// `|head|base|new-tag` after them also writes, so only on a throwaway repository: `head` is a
+/// pushed branch ahead of `base`, with no open change request, and `new-tag` a pushed tag without
+/// a release.
 #[test]
 #[ignore = "needs a real instance"]
-fn live_instance_answers_every_read() {
+fn live_instance_answers_every_call() {
     let spec = std::env::var("SAMPO_LIVE_FORGE").expect("SAMPO_LIVE_FORGE");
     let parts: Vec<&str> = spec.split('|').collect();
-    let [kind, web_url, repository, token, sha, login, tag] = parts[..] else {
-        panic!("SAMPO_LIVE_FORGE is kind|web-url|repository|token|sha|login|tag");
+    let [
+        kind,
+        web_url,
+        repository,
+        token,
+        sha,
+        login,
+        tag,
+        ref writes @ ..,
+    ] = parts[..]
+    else {
+        panic!(
+            "SAMPO_LIVE_FORGE is kind|web-url|repository|token|sha|login|tag[|head|base|new-tag]"
+        );
     };
     let kind = kind.parse::<ForgeKind>().expect("kind");
     let api_url = match kind {
@@ -796,4 +1872,54 @@ fn live_instance_answers_every_read() {
         let saved = client.download(asset, dir.path()).unwrap();
         println!("{asset:?}\n  {}", saved.sha256);
     }
+
+    match *writes {
+        [] => {}
+        [head, base, new_tag] => live_writes(&client, head, base, new_tag),
+        _ => panic!("the writes take head|base|new-tag"),
+    }
+}
+
+fn live_writes(client: &ForgeClient, head: &str, base: &str, tag: &str) {
+    let opened = client.ensure_change_request(head, base, "Release", "first");
+    let updated = client.ensure_change_request(head, base, "Release", "second");
+    let (opened, updated) = (opened.unwrap(), updated.unwrap());
+    assert!(opened.created && !updated.created);
+    assert_eq!(opened.url, updated.url);
+
+    let files = files(&["demo-a.tar.gz", "demo-b.tar.gz"]);
+    let ensure = |assets| {
+        let request = ReleaseRequest {
+            tag,
+            version: "1.0.0",
+            body: "notes",
+            prerelease: false,
+            assets,
+        };
+        let outcome = client.ensure_release(&request).unwrap();
+        assert!(outcome.failed.is_empty(), "{outcome:?}");
+        (outcome.state, outcome.added)
+    };
+    let (a, b) = ("demo-a.tar.gz".to_string(), "demo-b.tar.gz".to_string());
+    assert_eq!(
+        ensure(&files.assets[..1]),
+        (ReleaseState::Published, vec![a.clone()])
+    );
+    let completed = (ReleaseState::AlreadyPublished, vec![b.clone()]);
+    assert_eq!(ensure(&files.assets), completed);
+    assert_eq!(
+        ensure(&files.assets),
+        (ReleaseState::AlreadyPublished, Vec::new())
+    );
+
+    let release = client.release(tag).unwrap().expect("a published release");
+    let mut names: Vec<_> = release.assets.iter().map(|asset| &asset.name).collect();
+    names.sort();
+    assert_eq!(names, [&a, &b]);
+    let dir = tempfile::tempdir().unwrap();
+    for asset in &release.assets {
+        let saved = client.download(asset, dir.path()).unwrap();
+        assert_eq!(saved.sha256, sha256(&asset.name));
+    }
+    println!("{}\n{}", updated.url, client.forge().release_url(tag));
 }

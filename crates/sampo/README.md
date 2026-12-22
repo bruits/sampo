@@ -132,7 +132,7 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the release of each version tag on the current commit, on GitHub, GitLab, Forgejo, or Gitea. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
 
 > [!IMPORTANT]
-> Build the archives in your own workflow, and attach them to the release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input on GitHub. On GitLab, attach them as release links, each named after its file (e.g. `my-cli_linux_amd64.tar.gz`). A link can point to a file of the project's generic package registry.
+> Build the archives in your own workflow, and attach them to the release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input on GitHub, Forgejo, or Gitea. On GitLab, attach them as release links, each named after its file (e.g. `my-cli_linux_amd64.tar.gz`). A link can point to a file of the project's generic package registry.
 
 > [!TIP]
 > Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.

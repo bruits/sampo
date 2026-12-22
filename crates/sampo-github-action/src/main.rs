@@ -1,6 +1,5 @@
 mod error;
 mod git;
-mod github;
 mod sampo;
 
 use crate::error::{ActionError, Result};
@@ -10,8 +9,9 @@ use sampo_core::errors::SampoError;
 use sampo_core::types::PackageKind;
 use sampo_core::workspace::discover_workspace;
 use sampo_core::{
-    Config as SampoConfig, PublishExtraArgs, current_branch, header_matches_release_version,
-    mirror_parents,
+    Config as SampoConfig, Forge, ForgeClient, ForgeKind, PublishExtraArgs, ReleaseAsset,
+    ReleaseRequest, ReleaseState, TreeEntry, TreeSource, current_branch,
+    header_matches_release_version, mirror_parents,
 };
 use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,12 +49,6 @@ impl GitHubReleaseOptions {
 struct AssetSpec {
     pattern: String,
     rename: Option<String>,
-}
-
-#[derive(Debug)]
-struct ResolvedAsset {
-    path: PathBuf,
-    asset_name: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +414,9 @@ fn execute_operations(
 
     match config.mode {
         Mode::Auto => {
+            if config.commit_via_api {
+                check_commit_via_api(workspace)?;
+            }
             let plan = sampo::capture_release_plan(workspace)?;
             if plan.has_changes && config.dry_run {
                 println!(
@@ -432,17 +429,17 @@ fn execute_operations(
                     plan.releases.len()
                 );
                 let plan_requires_stabilize = plan_includes_prerelease(&plan.releases);
-                let github_client = create_github_client()?;
+                let client = create_forge_client(workspace)?;
                 let release_prepared = prepare_release_pr(
                     workspace,
                     config,
                     repo_config,
                     branch,
-                    &github_client,
+                    &client,
                     Some(plan),
                 )?;
                 let stabilize_prepared = if release_prepared && plan_requires_stabilize {
-                    prepare_stabilize_pr(workspace, config, repo_config, branch, &github_client)?
+                    prepare_stabilize_pr(workspace, config, repo_config, branch, &client)?
                 } else {
                     if plan_requires_stabilize && !release_prepared {
                         println!(
@@ -466,22 +463,17 @@ fn execute_operations(
                         "No pending changesets but prerelease packages exist on branch '{}'; checking for stabilize PR.",
                         branch
                     );
-                    let github_client = create_github_client()?;
-                    released = prepare_stabilize_pr(
-                        workspace,
-                        config,
-                        repo_config,
-                        branch,
-                        &github_client,
-                    )?;
+                    let client = create_forge_client(workspace)?;
+                    released =
+                        prepare_stabilize_pr(workspace, config, repo_config, branch, &client)?;
                 }
                 println!(
                     "No pending changesets found on branch '{}'. Checking for merged releases to publish.",
                     branch
                 );
                 let github_options = GitHubReleaseOptions::from_config(config);
-                let github_client = if github_options.create_github_release.is_enabled() {
-                    Some(create_github_client()?)
+                let client = if github_options.create_github_release.is_enabled() {
+                    Some(create_forge_client(workspace)?)
                 } else {
                     None
                 };
@@ -492,7 +484,7 @@ fn execute_operations(
                     &extra_args,
                     config.cargo_token.as_deref(),
                     &github_options,
-                    github_client.as_ref(),
+                    client.as_ref(),
                     published,
                 )?;
                 if distributes {
@@ -506,8 +498,8 @@ fn execute_operations(
         }
         Mode::Publish => {
             let github_options = GitHubReleaseOptions::from_config(config);
-            let github_client = if github_options.create_github_release.is_enabled() {
-                Some(create_github_client()?)
+            let client = if github_options.create_github_release.is_enabled() {
+                Some(create_forge_client(workspace)?)
             } else {
                 None
             };
@@ -518,7 +510,7 @@ fn execute_operations(
                 &extra_args,
                 config.cargo_token.as_deref(),
                 &github_options,
-                github_client.as_ref(),
+                client.as_ref(),
                 published,
             )?;
             if distributes {
@@ -544,18 +536,46 @@ fn emit_github_output(key: &str, value: bool) -> Result<()> {
     Ok(())
 }
 
-/// Create a GitHub client if credentials are available
-fn create_github_client() -> Result<github::GitHubClient> {
-    let repo = std::env::var("GITHUB_REPOSITORY")
-        .map_err(|_| ActionError::GitHubCredentialsNotAvailable)?;
-    let token =
-        std::env::var("GITHUB_TOKEN").map_err(|_| ActionError::GitHubCredentialsNotAvailable)?;
+/// The forge this job writes to. The configuration never names it, even where Sampo does not
+/// recognise the runner.
+fn job_forge(workspace: &Path) -> Option<Forge> {
+    Forge::of_ci_run(workspace, &SampoConfig::default())
+}
 
-    if repo.is_empty() || token.is_empty() {
-        return Err(ActionError::GitHubCredentialsNotAvailable);
+/// Create the client of the job's forge if credentials are available
+fn create_forge_client(workspace: &Path) -> Result<ForgeClient> {
+    let forge = job_forge(workspace).ok_or(ActionError::CredentialsNotAvailable)?;
+    let token = forge.token().ok_or(ActionError::CredentialsNotAvailable)?;
+    Ok(ForgeClient::new(forge, Some(token)))
+}
+
+/// Refuse `commit-via-api` where the forge has no equivalent, before anything is written
+fn check_commit_via_api(workspace: &Path) -> Result<()> {
+    match job_forge(workspace) {
+        Some(forge) if forge.kind != ForgeKind::GitHub => {
+            Err(ActionError::CommitViaApiUnavailable { forge: forge.kind })
+        }
+        _ => Ok(()),
     }
+}
 
-    github::GitHubClient::new(repo, token)
+/// Open the pull request of a release branch, or update the open one
+fn ensure_release_pr(
+    client: &ForgeClient,
+    pr_branch: &str,
+    base_branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<()> {
+    println!("Creating/updating PR: {} <- {}", base_branch, pr_branch);
+    let request = client.ensure_change_request(pr_branch, base_branch, title, body)?;
+    let done = if request.created {
+        "created"
+    } else {
+        "updated"
+    };
+    println!("PR {} successfully: {}", done, request.url);
+    Ok(())
 }
 
 fn prepare_release_pr(
@@ -563,7 +583,7 @@ fn prepare_release_pr(
     config: &Config,
     repo_config: &SampoConfig,
     branch: &str,
-    github_client: &github::GitHubClient,
+    client: &ForgeClient,
     provided_plan: Option<ReleasePlan>,
 ) -> Result<bool> {
     let plan = match provided_plan {
@@ -632,13 +652,13 @@ fn prepare_release_pr(
     commit_and_push(
         workspace,
         config,
-        github_client,
+        client,
         &pr_branch,
         "chore(release): bump versions and changelogs",
     )?;
 
     // Create PR
-    github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
+    ensure_release_pr(client, &pr_branch, &base_branch, &pr_title, &pr_body)?;
 
     // Switch back to the release branch's base to keep the workspace ready for subsequent steps
     git::git(&["checkout", branch], Some(workspace))?;
@@ -656,7 +676,7 @@ fn prepare_stabilize_pr(
     config: &Config,
     repo_config: &SampoConfig,
     branch: &str,
-    github_client: &github::GitHubClient,
+    client: &ForgeClient,
 ) -> Result<bool> {
     let prerelease_packages = collect_prerelease_packages(workspace)?;
     if prerelease_packages.is_empty() {
@@ -729,12 +749,12 @@ fn prepare_stabilize_pr(
     commit_and_push(
         workspace,
         config,
-        github_client,
+        client,
         &pr_branch,
         "chore(release): stabilize versions and changelogs",
     )?;
 
-    github_client.ensure_pull_request(&pr_branch, &base_branch, &pr_title, &pr_body)?;
+    ensure_release_pr(client, &pr_branch, &base_branch, &pr_title, &pr_body)?;
     git::git(&["checkout", branch], Some(workspace))?;
 
     println!(
@@ -751,7 +771,7 @@ fn prepare_stabilize_pr(
 fn commit_and_push(
     workspace: &Path,
     config: &Config,
-    github_client: &github::GitHubClient,
+    client: &ForgeClient,
     pr_branch: &str,
     message: &str,
 ) -> Result<()> {
@@ -759,7 +779,7 @@ fn commit_and_push(
     git::git(&["commit", "-m", message], Some(workspace))?;
 
     if config.commit_via_api {
-        recreate_head_via_api(workspace, github_client, pr_branch, message)
+        recreate_head_via_api(workspace, client, pr_branch, message)
     } else {
         git::git(
             &["push", "origin", &format!("HEAD:{}", pr_branch), "--force"],
@@ -772,7 +792,7 @@ fn commit_and_push(
 /// `pr_branch` to it
 fn recreate_head_via_api(
     workspace: &Path,
-    github_client: &github::GitHubClient,
+    client: &ForgeClient,
     pr_branch: &str,
     message: &str,
 ) -> Result<()> {
@@ -781,11 +801,10 @@ fn recreate_head_via_api(
     let local_tree = git::rev_parse("HEAD^{tree}", workspace)?;
     let entries = git::head_changes(workspace)?
         .into_iter()
-        .map(|change| tree_entry(workspace, github_client, change))
+        .map(|change| tree_entry(workspace, client, change))
         .collect::<Result<Vec<_>>>()?;
-    let commit =
-        github_client.create_commit(message, &parent, &base_tree, &local_tree, &entries)?;
-    github_client.force_branch(pr_branch, &commit)?;
+    let commit = client.create_commit(message, &parent, &base_tree, &local_tree, &entries)?;
+    client.force_branch(pr_branch, &commit)?;
     println!(
         "Committed {} through the GitHub API on {}",
         commit, pr_branch
@@ -803,15 +822,15 @@ fn tree_source(
     change: &git::FileChange,
     read_blob: impl FnOnce(&str) -> Result<Vec<u8>>,
     upload_blob: impl FnOnce(&[u8]) -> Result<String>,
-) -> Result<github::TreeSource> {
+) -> Result<TreeSource> {
     match &change.object {
         Some(object) if !change.is_submodule() => match String::from_utf8(read_blob(object)?) {
-            Ok(content) => Ok(github::TreeSource::Content { content }),
-            Err(binary) => Ok(github::TreeSource::Sha {
+            Ok(content) => Ok(TreeSource::Content { content }),
+            Err(binary) => Ok(TreeSource::Sha {
                 sha: Some(upload_blob(binary.as_bytes())?),
             }),
         },
-        object => Ok(github::TreeSource::Sha {
+        object => Ok(TreeSource::Sha {
             sha: object.clone(),
         }),
     }
@@ -819,15 +838,15 @@ fn tree_source(
 
 fn tree_entry(
     workspace: &Path,
-    github_client: &github::GitHubClient,
+    client: &ForgeClient,
     change: git::FileChange,
-) -> Result<github::TreeEntry> {
+) -> Result<TreeEntry> {
     let source = tree_source(
         &change,
         |object| git::output(&["cat-file", "blob", object], workspace),
-        |content| github_client.create_blob(content),
+        |content| Ok(client.create_blob(content)?),
     )?;
-    Ok(github::TreeEntry {
+    Ok(TreeEntry {
         kind: change.tree_type(),
         path: change.path,
         mode: change.mode,
@@ -927,7 +946,7 @@ fn post_merge_publish(
     extra_args: &PublishExtraArgs,
     cargo_token: Option<&str>,
     github_options: &GitHubReleaseOptions,
-    github_client: Option<&github::GitHubClient>,
+    client: Option<&ForgeClient>,
     published: &mut bool,
 ) -> Result<Vec<String>> {
     // Setup git identity for tag creation
@@ -945,7 +964,7 @@ fn post_merge_publish(
         dry_run,
         &new_tags,
         github_options,
-        github_client,
+        client,
         published,
     );
 
@@ -1012,7 +1031,7 @@ fn push_tags_and_create_releases(
     dry_run: bool,
     new_tags: &[String],
     github_options: &GitHubReleaseOptions,
-    github_client: Option<&github::GitHubClient>,
+    client: Option<&ForgeClient>,
     published: &mut bool,
 ) -> Vec<String> {
     let mut failures = Vec::new();
@@ -1041,10 +1060,11 @@ fn push_tags_and_create_releases(
             }
             let release_tags: Vec<&String> =
                 new_tags.iter().filter(|tag| gets_release(tag)).collect();
-            if !release_tags.is_empty() {
+            if let Some(client) = client.filter(|_| !release_tags.is_empty()) {
                 println!(
-                    "Would create {} GitHub releases (skipped in dry-run mode)",
-                    release_tags.len()
+                    "Would create {} {} releases (skipped in dry-run mode)",
+                    release_tags.len(),
+                    client.forge().kind
                 );
                 for tag in release_tags {
                     println!("  - {}", tag);
@@ -1066,10 +1086,17 @@ fn push_tags_and_create_releases(
     }
     *published |= !release_tags.is_empty();
 
-    let Some(client) = github_client.filter(|_| github_options.create_github_release.is_enabled())
-    else {
+    let Some(client) = client.filter(|_| github_options.create_github_release.is_enabled()) else {
         return failures;
     };
+
+    let forge = client.forge().kind;
+    if forge != ForgeKind::GitHub && github_options.open_discussion.is_enabled() {
+        eprintln!(
+            "Warning: open-discussion is ignored, because {} has no discussions.",
+            forge
+        );
+    }
 
     match sampo_core::git::tags_at_head(workspace) {
         Ok(tags) => {
@@ -1083,19 +1110,17 @@ fn push_tags_and_create_releases(
     release_tags.retain(gets_release);
 
     for tag in &release_tags {
-        println!("Creating GitHub release for {}", tag);
-        if let Err(e) =
-            create_github_release_for_tag(client, tag, workspace, github_options, published)
-        {
-            failures.push(format!("GitHub release for {}: {}", tag, e));
+        println!("Creating {} release for {}", forge, tag);
+        if let Err(e) = create_release_for_tag(client, tag, workspace, github_options, published) {
+            failures.push(format!("{} release for {}: {}", forge, tag, e));
         }
     }
 
     failures
 }
 
-fn create_github_release_for_tag(
-    github_client: &github::GitHubClient,
+fn create_release_for_tag(
+    client: &ForgeClient,
     tag: &str,
     workspace: &Path,
     github_options: &GitHubReleaseOptions,
@@ -1108,7 +1133,6 @@ fn create_github_release_for_tag(
         None => format!("Automated release for tag {}", tag),
     };
 
-    let prerelease = tag_is_prerelease_with_config(tag, config.as_ref());
     let assets = resolve_release_assets(workspace, tag, &github_options.asset_specs)?;
     if assets.is_empty() && !github_options.asset_specs.is_empty() {
         eprintln!(
@@ -1117,88 +1141,71 @@ fn create_github_release_for_tag(
         );
     }
 
-    let published_now = if assets.is_empty() {
-        github_client
-            .create_release(tag, &body, prerelease, false)?
-            .created
-    } else {
-        // A published release takes no more assets once immutable releases are on, so a
-        // release with assets stays a draft until they are all uploaded.
-        let release = match github_client.find_release(tag)? {
-            Some(release) => release,
-            None => github_client.create_release(tag, &body, prerelease, true)?,
-        };
-        let missing: Vec<ResolvedAsset> = assets
-            .into_iter()
-            .filter(|asset| {
-                let uploaded = release
-                    .assets
-                    .iter()
-                    .any(|a| a.name == asset.asset_name && a.state == "uploaded");
-                if uploaded {
-                    println!("Release asset '{}' is already uploaded", asset.asset_name);
-                }
-                !uploaded
-            })
+    let parsed_tag = parse_tag_with_config(tag, config.as_ref());
+    let (package, version) = parsed_tag
+        .as_ref()
+        .map_or((tag, tag), |(package, version)| (package, version));
+    let outcome = client.ensure_release(&ReleaseRequest {
+        tag,
+        version,
+        body: &body,
+        prerelease: tag_is_prerelease_with_config(tag, config.as_ref()),
+        assets: &assets,
+    })?;
+
+    let published_now = outcome.state == ReleaseState::Published;
+    let completed = outcome.state == ReleaseState::AlreadyPublished && !outcome.added.is_empty();
+    *published |= published_now || completed;
+
+    for asset in &assets {
+        if outcome.added.contains(&asset.name) {
+            println!(
+                "Uploaded release asset '{}' from {}",
+                asset.name,
+                asset.path.display()
+            );
+        } else if !outcome.failed.iter().any(|(name, _)| *name == asset.name) {
+            println!("Release asset '{}' is already uploaded", asset.name);
+        }
+    }
+    let forge = client.forge();
+    match outcome.state {
+        ReleaseState::Published => println!(
+            "Published {} release for {}: {}",
+            forge.kind,
+            tag,
+            forge.release_url(tag)
+        ),
+        ReleaseState::AlreadyPublished => println!(
+            "Found existing {} release for {}: {}",
+            forge.kind,
+            tag,
+            forge.release_url(tag)
+        ),
+        ReleaseState::Unpublished => {}
+    }
+    if !outcome.failed.is_empty() {
+        let failed: Vec<String> = outcome
+            .failed
+            .iter()
+            .map(|(name, error)| format!("'{}' ({})", name, error))
             .collect();
-
-        if !release.draft && release.immutable && !missing.is_empty() {
-            let names: Vec<String> = missing
-                .iter()
-                .map(|asset| format!("'{}'", asset.asset_name))
-                .collect();
-            return Err(ActionError::SampoCommandFailed {
-                operation: "github-release".to_string(),
-                message: format!(
-                    "the release is published and immutable, so it takes no more assets ({}); only a new version can carry them",
-                    names.join(", ")
-                ),
-            });
-        }
-
-        let mut failed_assets = Vec::new();
-        for asset in &missing {
-            match github_client.upload_release_asset(
-                &release.upload_url,
-                &asset.path,
-                &asset.asset_name,
-            ) {
-                Ok(()) => {
-                    *published |= !release.draft;
-                    println!(
-                        "Uploaded release asset '{}' from {}",
-                        asset.asset_name,
-                        asset.path.display()
-                    );
-                }
-                Err(e) => failed_assets.push(format!("'{}' ({})", asset.asset_name, e)),
-            }
-        }
-        if !failed_assets.is_empty() {
-            return Err(ActionError::SampoCommandFailed {
-                operation: "release-asset-upload".to_string(),
-                message: format!("failed to upload {}", failed_assets.join(", ")),
-            });
-        }
-
-        if release.draft {
-            github_client.publish_release(&release)?;
-        }
-        release.draft
-    };
-    *published |= published_now;
+        return Err(ActionError::SampoCommandFailed {
+            operation: "release-asset-upload".to_string(),
+            message: format!("failed to upload {}", failed.join(", ")),
+        });
+    }
 
     // Optionally open a Discussion for this release (based on filter)
     if published_now
-        && let Some((package_name, _version)) = parse_tag_with_config(tag, config.as_ref())
-        && github_options.open_discussion.matches(&package_name)
-        && let Err(e) = github_client.create_discussion(
-            tag,
-            &body,
-            github_options.discussion_category.as_deref(),
-        )
+        && forge.kind == ForgeKind::GitHub
+        && parsed_tag.is_some()
+        && github_options.open_discussion.matches(package)
     {
-        eprintln!("Warning: Failed to create discussion for {}: {}", tag, e);
+        match client.announce_release(tag, &body, github_options.discussion_category.as_deref()) {
+            Ok(()) => println!("Opened GitHub Discussion for {}", tag),
+            Err(e) => eprintln!("Warning: Failed to create discussion for {}: {}", tag, e),
+        }
     }
 
     Ok(())
@@ -1338,7 +1345,7 @@ fn resolve_release_assets(
     workspace: &Path,
     tag: &str,
     specs: &[AssetSpec],
-) -> Result<Vec<ResolvedAsset>> {
+) -> Result<Vec<ReleaseAsset>> {
     if specs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1417,7 +1424,10 @@ fn resolve_release_assets(
                         continue;
                     }
 
-                    resolved.push(ResolvedAsset { path, asset_name });
+                    resolved.push(ReleaseAsset {
+                        name: asset_name,
+                        path,
+                    });
                 }
                 Err(err) => {
                     println!(
@@ -1640,27 +1650,30 @@ mod tests {
     }
 
     #[test]
-    fn test_create_github_client() {
+    fn test_create_forge_client() {
+        let workspace = tempfile::tempdir().unwrap();
         // Test without environment variables
         unsafe {
             std::env::remove_var("GITHUB_REPOSITORY");
             std::env::remove_var("GITHUB_TOKEN");
         }
-        assert!(create_github_client().is_err());
+        assert!(create_forge_client(workspace.path()).is_err());
 
         // Test with empty values
         unsafe {
             std::env::set_var("GITHUB_REPOSITORY", "");
             std::env::set_var("GITHUB_TOKEN", "token");
         }
-        assert!(create_github_client().is_err());
+        assert!(create_forge_client(workspace.path()).is_err());
 
         // Test with valid values
         unsafe {
             std::env::set_var("GITHUB_REPOSITORY", "owner/repo");
             std::env::set_var("GITHUB_TOKEN", "valid_token");
         }
-        assert!(create_github_client().is_ok());
+        let client = create_forge_client(workspace.path()).unwrap();
+        assert_eq!(client.forge().kind, ForgeKind::GitHub);
+        assert_eq!(client.forge().repository, "owner/repo");
 
         // Clean up
         unsafe {
@@ -1713,7 +1726,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             source,
-            github::TreeSource::Content {
+            TreeSource::Content {
                 content: "# Changelog\n".to_string()
             }
         );
@@ -1729,7 +1742,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             source,
-            github::TreeSource::Sha {
+            TreeSource::Sha {
                 sha: Some("uploaded".to_string())
             }
         );
@@ -1745,7 +1758,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             source,
-            github::TreeSource::Sha {
+            TreeSource::Sha {
                 sha: Some("abc".to_string())
             }
         );
@@ -1759,7 +1772,7 @@ mod tests {
             upload,
         )
         .unwrap();
-        assert_eq!(source, github::TreeSource::Sha { sha: None });
+        assert_eq!(source, TreeSource::Sha { sha: None });
     }
 
     #[test]
@@ -1807,7 +1820,7 @@ mod tests {
         let assets = resolve_release_assets(workspace, "my-crate-v1.0.0", &specs)
             .expect("asset resolution should succeed");
         assert_eq!(assets.len(), 1);
-        assert_eq!(assets[0].asset_name, "my-crate-1.0.0.tar.gz");
+        assert_eq!(assets[0].name, "my-crate-1.0.0.tar.gz");
         assert_eq!(assets[0].path, artifact_path);
     }
 
@@ -1948,7 +1961,7 @@ mod tests {
             .expect("asset resolution should succeed with short tags");
 
         assert_eq!(assets.len(), 1);
-        assert_eq!(assets[0].asset_name, "my-package-1.0.0-release.tar.gz");
+        assert_eq!(assets[0].name, "my-package-1.0.0-release.tar.gz");
         assert_eq!(assets[0].path, artifact_path);
     }
 
@@ -1979,11 +1992,8 @@ mod tests {
             .expect("asset resolution should succeed with short tag prerelease");
 
         assert_eq!(assets.len(), 1);
-        // When no rename, asset_name is the original filename
-        assert_eq!(
-            assets[0].asset_name,
-            "my-package-1.0.0-alpha.1-linux.tar.gz"
-        );
+        // When no rename, the name is the original filename
+        assert_eq!(assets[0].name, "my-package-1.0.0-alpha.1-linux.tar.gz");
     }
 
     #[test]
@@ -2039,10 +2049,10 @@ mod tests {
         assert!(
             sampo_assets
                 .iter()
-                .all(|a| a.asset_name.starts_with("sampo-0.9.0-"))
+                .all(|a| a.name.starts_with("sampo-0.9.0-"))
         );
-        assert!(sampo_assets.iter().any(|a| a.asset_name.contains("linux")));
-        assert!(sampo_assets.iter().any(|a| a.asset_name.contains("darwin")));
+        assert!(sampo_assets.iter().any(|a| a.name.contains("linux")));
+        assert!(sampo_assets.iter().any(|a| a.name.contains("darwin")));
 
         // Test with sampo-github-action tag - should only match action binaries
         let action_assets = resolve_release_assets(workspace, "sampo-github-action-v0.8.2", &specs)
@@ -2055,14 +2065,10 @@ mod tests {
         assert!(
             action_assets
                 .iter()
-                .all(|a| a.asset_name.starts_with("sampo-github-action-0.8.2-"))
+                .all(|a| a.name.starts_with("sampo-github-action-0.8.2-"))
         );
-        assert!(action_assets.iter().any(|a| a.asset_name.contains("linux")));
-        assert!(
-            action_assets
-                .iter()
-                .any(|a| a.asset_name.contains("darwin"))
-        );
+        assert!(action_assets.iter().any(|a| a.name.contains("linux")));
+        assert!(action_assets.iter().any(|a| a.name.contains("darwin")));
     }
 
     #[test]

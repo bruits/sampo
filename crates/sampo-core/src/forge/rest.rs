@@ -1,12 +1,17 @@
 //! GitHub's REST API, and the Forgejo and Gitea APIs modelled on it.
 
 use super::ForgeKind;
-use super::client::{Asset, ForgeClient, Release, Repository, checked_sha256, with_query};
-use crate::errors::Result;
-use reqwest::{StatusCode, Url};
+use super::client::{
+    Asset, ChangeRequest, ForgeClient, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
+    ReleaseState, Repository, checked_sha256, with_query,
+};
+use crate::errors::{Result, SampoError};
+use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
+use serde_json::{Value, json};
 
-/// Contributors are searched this far.
+/// Contributors and open pull requests are searched this far.
 const MAX_PAGES: u32 = 20;
 
 #[derive(Deserialize)]
@@ -63,8 +68,67 @@ struct License {
     spdx_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct PullRequest {
+    number: u64,
+    head: Branch,
+    base: Branch,
+}
+
+#[derive(Deserialize)]
+struct Branch {
+    #[serde(rename = "ref")]
+    name: String,
+    /// Null once a fork is deleted.
+    repo: Option<BranchRepository>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct BranchRepository {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct PullRequestPage {
+    html_url: String,
+}
+
+/// What completing a release needs of it. [`ReleaseAnswer`] is what reading one does.
+#[derive(Deserialize)]
+struct ReleaseToComplete {
+    id: u64,
+    tag_name: String,
+    upload_url: String,
+    #[serde(default)]
+    draft: bool,
+    /// GitHub only, and absent on GitHub Enterprise Server versions without immutable releases.
+    #[serde(default)]
+    immutable: bool,
+    #[serde(default)]
+    assets: Vec<ExistingAsset>,
+}
+
+#[derive(Deserialize)]
+struct ExistingAsset {
+    /// Only an unfinished upload is addressed by it.
+    #[serde(default)]
+    id: u64,
+    name: String,
+    /// GitHub only: `uploaded` once the upload completed. Forgejo and Gitea list finished uploads
+    /// alone.
+    state: Option<String>,
+}
+
+impl ExistingAsset {
+    fn is_uploaded(&self) -> bool {
+        self.state
+            .as_deref()
+            .is_none_or(|state| state == "uploaded")
+    }
+}
+
 /// A URL under the repository.
-fn repository_url(client: &ForgeClient, segments: &[&str]) -> Result<Url> {
+pub(super) fn repository_url(client: &ForgeClient, segments: &[&str]) -> Result<Url> {
     let repository = client.forge().repository.split('/');
     client.api_url(
         std::iter::once("repos")
@@ -155,6 +219,233 @@ impl AssetAnswer {
             download_url,
         })
     }
+}
+
+pub(super) fn ensure_pull_request(
+    client: &ForgeClient,
+    head: &str,
+    base: &str,
+    title: &str,
+    body: &str,
+) -> Result<ChangeRequest> {
+    // The forges disagree on the status and the wording of a duplicate, so the open pull request
+    // is looked for first.
+    let existing = open_pull_request(client, head, base)?;
+    let pull: PullRequestPage = match &existing {
+        Some(number) => write_pull_request(
+            client,
+            Method::PATCH,
+            repository_url(client, &["pulls", &number.to_string()])?,
+            &json!({ "title": title, "body": body }),
+            "update the pull request",
+        )?,
+        None => write_pull_request(
+            client,
+            Method::POST,
+            repository_url(client, &["pulls"])?,
+            &json!({ "title": title, "body": body, "head": head, "base": base }),
+            "open the pull request",
+        )?,
+    };
+    Ok(ChangeRequest {
+        url: pull.html_url,
+        created: existing.is_none(),
+    })
+}
+
+fn write_pull_request(
+    client: &ForgeClient,
+    method: Method,
+    url: Url,
+    payload: &Value,
+    action: &str,
+) -> Result<PullRequestPage> {
+    let response = client.answer(client.request(method, url, action)?.json(payload), action)?;
+    // Forgejo lets a job's token push to a private repository, but not open a pull request there.
+    let refused = client.forge().kind == ForgeKind::Forgejo
+        && response.status() == StatusCode::NOT_FOUND
+        && client.has_token();
+    client.parsed(response, action).map_err(|error| match error {
+        SampoError::Forge(message) if refused => SampoError::Forge(format!(
+            "{message}. If this repository is private and the token is the job's own, set FORGEJO_TOKEN in the env of this step (github-token in the Action) to an access token that can write to the repository."
+        )),
+        error => error,
+    })
+}
+
+/// The number of the open pull request from `head` into `base`, both in this repository.
+///
+/// Each forge ignores the filters it does not know, so all are sent and the answer is checked:
+/// GitHub wants `head=owner:branch`, Forgejo reads `head` and `base` as branch names from 16.0
+/// only, and Gitea filters on `base_branch` alone.
+fn open_pull_request(client: &ForgeClient, head: &str, base: &str) -> Result<Option<u64>> {
+    let forge = client.forge();
+    let head_filter = match forge.kind {
+        ForgeKind::GitHub => {
+            let owner = forge.repository.split('/').next().unwrap_or_default();
+            format!("{owner}:{head}")
+        }
+        _ => head.to_string(),
+    };
+    let pulls = repository_url(client, &["pulls"])?;
+    for page in 1..=MAX_PAGES {
+        let url = with_query(
+            pulls.clone(),
+            &[
+                ("state", "open"),
+                ("head", &head_filter),
+                ("base", base),
+                ("base_branch", base),
+                ("per_page", "100"),
+                ("limit", "50"),
+                ("page", &page.to_string()),
+            ],
+        );
+        let page: Vec<PullRequest> = client.json(url, "list the open pull requests")?;
+        if page.is_empty() {
+            break;
+        }
+        // A fork's pull request can share both branch names. Its base is always this repository.
+        let found = page.iter().find(|pull| {
+            pull.head.name == head && pull.base.name == base && pull.head.repo == pull.base.repo
+        });
+        if let Some(pull) = found {
+            return Ok(Some(pull.number));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn ensure_release(
+    client: &ForgeClient,
+    request: &ReleaseRequest<'_>,
+) -> Result<ReleaseOutcome> {
+    let release = match find_release(client, request.tag)? {
+        Some(release) => release,
+        None => {
+            // A published release takes no more assets once immutable releases are on, so a
+            // release with assets stays a draft until they are all uploaded.
+            let draft = !request.assets.is_empty();
+            let release = client.write(
+                Method::POST,
+                repository_url(client, &["releases"])?,
+                &json!({
+                    "tag_name": request.tag,
+                    "name": request.tag,
+                    "body": request.body,
+                    "draft": draft,
+                    "prerelease": request.prerelease,
+                }),
+                "create the release",
+            )?;
+            if !draft {
+                return Ok(ReleaseOutcome {
+                    state: ReleaseState::Published,
+                    added: Vec::new(),
+                    failed: Vec::new(),
+                });
+            }
+            release
+        }
+    };
+
+    let missing: Vec<&ReleaseAsset> = request
+        .assets
+        .iter()
+        .filter(|asset| {
+            let mut existing = release.assets.iter();
+            !existing.any(|existing| existing.name == asset.name && existing.is_uploaded())
+        })
+        .collect();
+    if !release.draft && release.immutable && !missing.is_empty() {
+        let names: Vec<String> = missing
+            .iter()
+            .map(|asset| format!("'{}'", asset.name))
+            .collect();
+        return Err(client.error(
+            "complete the release",
+            format!(
+                "the release is published and immutable, so it takes no more assets ({}); only a new version can carry them",
+                names.join(", ")
+            ),
+        ));
+    }
+
+    let (mut added, mut failed) = (Vec::new(), Vec::new());
+    for asset in missing {
+        match add_asset(client, &release, asset) {
+            Ok(()) => added.push(asset.name.clone()),
+            Err(error) => failed.push((asset.name.clone(), error)),
+        }
+    }
+    let state = if !release.draft {
+        ReleaseState::AlreadyPublished
+    } else if failed.is_empty() {
+        client.write::<IgnoredAny>(
+            Method::PATCH,
+            repository_url(client, &["releases", &release.id.to_string()])?,
+            &json!({ "draft": false }),
+            "publish the release",
+        )?;
+        ReleaseState::Published
+    } else {
+        ReleaseState::Unpublished
+    };
+    Ok(ReleaseOutcome {
+        state,
+        added,
+        failed,
+    })
+}
+
+/// The release of a tag, published or draft.
+fn find_release(client: &ForgeClient, tag: &str) -> Result<Option<ReleaseToComplete>> {
+    let by_tag = repository_url(client, &["releases", "tags", tag])?;
+    let found = client.json_unless(by_tag, "look for the release", &[StatusCode::NOT_FOUND])?;
+    if found.is_some() || client.forge().kind != ForgeKind::GitHub {
+        return Ok(found);
+    }
+    // GitHub never returns a draft by tag: it is searched among the 100 latest releases.
+    let latest = with_query(
+        repository_url(client, &["releases"])?,
+        &[("per_page", "100")],
+    );
+    let latest: Vec<ReleaseToComplete> = client.json(latest, "list the releases")?;
+    Ok(latest
+        .into_iter()
+        .find(|release| release.draft && release.tag_name == tag))
+}
+
+fn add_asset(
+    client: &ForgeClient,
+    release: &ReleaseToComplete,
+    asset: &ReleaseAsset,
+) -> Result<()> {
+    // An upload that broke off holds its name on GitHub until it is deleted.
+    for unfinished in release.assets.iter().filter(|a| a.name == asset.name) {
+        const ACTION: &str = "delete an unfinished release asset";
+        let id = unfinished.id.to_string();
+        let url = repository_url(client, &["releases", "assets", &id])?;
+        client.send(client.request(Method::DELETE, url, ACTION)?, ACTION)?;
+    }
+    let url = match client.forge().kind {
+        // GitHub takes uploads on a domain of its own, which it names in a URI template.
+        ForgeKind::GitHub => {
+            let url = release.upload_url.split('{').next().unwrap_or_default();
+            Url::parse(url).map_err(|e| {
+                client.error(
+                    "upload a release asset",
+                    format!("invalid address {url}: {e}"),
+                )
+            })?
+        }
+        _ => repository_url(client, &["releases", &release.id.to_string(), "assets"])?,
+    };
+    client.upload(
+        Method::POST,
+        with_query(url, &[("name", &asset.name)]),
+        asset,
+    )
 }
 
 pub(super) fn repository(client: &ForgeClient) -> Result<Repository> {
