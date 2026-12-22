@@ -1,5 +1,10 @@
 mod changeset;
 mod error;
+#[cfg(test)]
+mod github_tests;
+#[cfg(test)]
+#[path = "../../sampo-core/tests/common/stand_in.rs"]
+mod stand_in;
 
 use crate::{
     changeset::analyze_pr_changesets,
@@ -27,6 +32,8 @@ struct AppState {
     webhook_secret: Arc<String>,
     app_id: u64,
     private_key: Arc<EncodingKey>,
+    /// Without a trailing slash.
+    api_url: Arc<str>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,11 +77,10 @@ async fn main() -> Result<()> {
         webhook_secret: Arc::new(secret),
         app_id,
         private_key: Arc::new(private_key),
+        api_url: "https://api.github.com".into(),
     };
 
-    let app = Router::new()
-        .route("/webhook", post(webhook))
-        .with_state(app_state);
+    let app = router(app_state);
 
     let addr: SocketAddr = std::env::var("ADDR")
         .ok()
@@ -94,6 +100,12 @@ async fn main() -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/webhook", post(webhook))
+        .with_state(state)
 }
 
 async fn webhook(
@@ -573,12 +585,14 @@ fn create_jwt(app_id: u64, private_key: &EncodingKey) -> Result<String> {
 }
 
 /// Get installation ID and bot login for a repository
-async fn get_installation(app_jwt: &str, owner: &str, repo: &str) -> Result<(u64, String)> {
+async fn get_installation(
+    api_url: &str,
+    app_jwt: &str,
+    owner: &str,
+    repo: &str,
+) -> Result<(u64, String)> {
     let client = reqwest::Client::new();
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/installation",
-        owner, repo
-    );
+    let url = format!("{api_url}/repos/{owner}/{repo}/installation");
 
     let response = client
         .get(&url)
@@ -613,12 +627,13 @@ fn parse_installation(installation: &serde_json::Value) -> Result<(u64, String)>
 }
 
 /// Get installation access token
-async fn get_installation_token(app_jwt: &str, installation_id: u64) -> Result<String> {
+async fn get_installation_token(
+    api_url: &str,
+    app_jwt: &str,
+    installation_id: u64,
+) -> Result<String> {
     let client = reqwest::Client::new();
-    let url = format!(
-        "https://api.github.com/app/installations/{}/access_tokens",
-        installation_id
-    );
+    let url = format!("{api_url}/app/installations/{installation_id}/access_tokens");
 
     let response = client
         .post(&url)
@@ -653,13 +668,15 @@ async fn get_installation_client(
     let jwt = create_jwt(state.app_id, &state.private_key)?;
 
     // Get installation ID for this repo
-    let (installation_id, bot_login) = get_installation(&jwt, owner, repo).await?;
+    let (installation_id, bot_login) = get_installation(&state.api_url, &jwt, owner, repo).await?;
 
     // Get installation token
-    let installation_token = get_installation_token(&jwt, installation_id).await?;
+    let installation_token = get_installation_token(&state.api_url, &jwt, installation_id).await?;
 
     // Create authenticated octocrab client
     let client = octocrab::Octocrab::builder()
+        .base_uri(state.api_url.as_ref())
+        .map_err(BotError::from_github_auth)?
         .personal_token(installation_token)
         .build()
         .map_err(BotError::from_github_auth)?;
