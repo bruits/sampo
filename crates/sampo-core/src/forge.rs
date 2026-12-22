@@ -144,7 +144,7 @@ impl ForgeKind {
     }
 
     /// The variables a token for this forge goes by, the first one set wins.
-    fn token_variables(self) -> &'static [&'static str] {
+    pub(crate) fn token_variables(self) -> &'static [&'static str] {
         match self {
             Self::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
             Self::GitLab => &["GITLAB_TOKEN"],
@@ -175,6 +175,9 @@ impl ForgeKind {
     }
 }
 
+/// The user name GitLab reserves for the token of a job.
+pub(crate) const GITLAB_JOB_USER: &str = "gitlab-ci-token";
+
 /// What authenticates against a forge's API.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Token {
@@ -182,6 +185,24 @@ pub enum Token {
     Access(String),
     /// GitLab's `CI_JOB_TOKEN`, which goes in a header of its own and has fewer rights.
     GitLabJob(String),
+}
+
+impl Token {
+    pub(crate) fn secret(&self) -> &str {
+        match self {
+            Self::Access(token) | Self::GitLabJob(token) => token,
+        }
+    }
+
+    /// The user name that goes with this token when git sends it as a password.
+    pub(crate) fn git_user(&self, kind: ForgeKind) -> &'static str {
+        match (self, kind) {
+            (Self::GitLabJob(_), _) => GITLAB_JOB_USER,
+            (Self::Access(_), ForgeKind::GitLab) => "oauth2",
+            // Forgejo and Gitea take any name.
+            (Self::Access(_), _) => "x-access-token",
+        }
+    }
 }
 
 impl fmt::Debug for Token {
@@ -216,7 +237,7 @@ impl Forge {
     /// `config`, `GITHUB_REPOSITORY` set by hand, or the `origin` remote say: those name the forge
     /// changelogs link to, which can be the upstream of a fork, or the origin of a mirror. Any
     /// other CI says nothing of its forge, so it is the one [`Self::resolve`] gives.
-    pub fn of_ci_run(root: &Path, config: &Config) -> Option<Self> {
+    pub(crate) fn of_ci_run(root: &Path, config: &Config) -> Option<Self> {
         Self::of_ci_run_from(config, &env_var, origin_url(root).as_deref()).map(warned)
     }
 
@@ -451,6 +472,24 @@ impl Forge {
                 || self.web_url.clone(),
                 |url| url.trim_end_matches('/').to_string(),
             )
+    }
+
+    /// `remote` without its user name and password, when it is an HTTP address on this instance.
+    pub(crate) fn http_remote(&self, remote: &str) -> Option<Url> {
+        let mut remote = Url::parse(remote).ok()?;
+        let instance = Url::parse(&self.web_url).ok()?;
+        let on_instance = matches!(remote.scheme(), "https" | "http")
+            && remote.origin() == instance.origin()
+            && remote
+                .path()
+                .strip_prefix(instance.path().trim_end_matches('/'))?
+                .starts_with('/');
+        if !on_instance {
+            return None;
+        }
+        remote.set_username("").ok()?;
+        remote.set_password(None).ok()?;
+        Some(remote)
     }
 
     pub fn commit_url(&self, sha: &str) -> String {
@@ -1517,6 +1556,36 @@ mod tests {
             gitlab.commit_url("abc"),
             "https://gitlab.com/g/s/p/-/commit/abc"
         );
+    }
+
+    #[test]
+    fn a_remote_on_the_instance_loses_its_credentials() {
+        let gitlab = forge(ForgeKind::GitLab, "https://example.com/gitlab", "", "g/p").unwrap();
+        for (remote, expected) in [
+            (
+                "https://gitlab-ci-token:job@example.com/gitlab/g/p.git",
+                Some("https://example.com/gitlab/g/p.git"),
+            ),
+            (
+                "https://example.com:443/gitlab/g/p.git",
+                Some("https://example.com/gitlab/g/p.git"),
+            ),
+            ("https://example.com/gitlab-other/g/p.git", None),
+            ("https://example.com/g/p.git", None),
+            ("https://example.com:8443/gitlab/g/p.git", None),
+            // A token must not travel in clear.
+            ("http://example.com/gitlab/g/p.git", None),
+            ("https://example.com.evil.org/gitlab/g/p.git", None),
+            ("git@example.com:g/p.git", None),
+            ("ssh://git@example.com/gitlab/g/p.git", None),
+            ("/srv/git/p.git", None),
+        ] {
+            assert_eq!(
+                gitlab.http_remote(remote).as_ref().map(Url::as_str),
+                expected,
+                "{remote}"
+            );
+        }
     }
 
     fn token(kind: ForgeKind, web_url: &str, env: &[(&str, &str)]) -> Option<Token> {

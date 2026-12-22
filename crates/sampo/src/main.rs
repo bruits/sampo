@@ -1,4 +1,5 @@
 mod add;
+mod ci;
 mod cli;
 mod distribute;
 mod init;
@@ -118,6 +119,13 @@ fn main() -> ExitCode {
                 return exit::ERROR;
             }
         },
+        // A pipeline takes any other code than 0 for a failure, so having nothing to do is a success.
+        Commands::Ci(args) => {
+            if let Err(e) = ci::run(&args.command) {
+                eprintln!("Failed to run sampo ci: {e}");
+                return exit::ERROR;
+            }
+        }
         Commands::Pre(args) => match prerelease::run(&args) {
             Ok(true) => {}
             Ok(false) => return exit::no_changes(),

@@ -1,5 +1,6 @@
 pub mod adapters;
 pub mod changeset;
+pub mod ci;
 pub mod config;
 pub mod distribute;
 pub mod enrichment;

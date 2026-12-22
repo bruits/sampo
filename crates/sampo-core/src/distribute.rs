@@ -101,6 +101,16 @@ pub fn check_distribute_config(root: &Path) -> Result<()> {
 ///
 /// Every channel is tried, and the failures are returned together at the end.
 pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<DistributeOutput> {
+    distribute_from(None, root, dry_run, tags)
+}
+
+/// [`run_distribute`], with releases read by `client`, or from the resolved forge when `None`.
+pub(crate) fn distribute_from(
+    client: Option<ForgeClient>,
+    root: &Path,
+    dry_run: bool,
+    tags: &[String],
+) -> Result<DistributeOutput> {
     let workspace = discover_workspace(root)?;
     let config = Config::load(&workspace.root)?;
     let channels = resolve_channels(&config, &workspace)?;
@@ -148,13 +158,18 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
         return Ok(output);
     }
 
-    let client = ForgeClient::resolve(&workspace.root, &config).ok_or_else(|| {
+    let configured = ForgeClient::resolve(&workspace.root, &config);
+    // One entry names one tap, and its token, wherever the releases are read.
+    let taps_url = configured
+        .as_ref()
+        .map(|configured| configured.forge().taps_url(&config.forge));
+    let client = client.or(configured).ok_or_else(|| {
         SampoError::Config(
             "cannot tell which repository holds the releases: set kind, url, and repository under [forge] in .sampo/config.toml".into(),
         )
     })?;
     let kind = client.forge().kind;
-    let taps_url = client.forge().taps_url(&config.forge);
+    let taps_url = taps_url.unwrap_or_else(|| client.forge().taps_url(&config.forge));
     let identity = git_repo::identity(&workspace.root);
     let mut failures = Vec::new();
     for (tag, version, channels) in releases {

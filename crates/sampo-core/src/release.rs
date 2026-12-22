@@ -607,10 +607,19 @@ enum PlanOutcome {
 
 /// Main release function that can be called from CLI or other interfaces
 pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutput> {
+    release_on(None, root, dry_run)
+}
+
+/// [`run_release`] on `branch`, whatever is checked out, or on the current one when `None`.
+pub(crate) fn release_on(
+    branch: Option<&str>,
+    root: &std::path::Path,
+    dry_run: bool,
+) -> Result<ReleaseOutput> {
     let workspace = discover_workspace(root)?;
     let config = Config::load(&workspace.root)?;
 
-    let branch = current_branch()?;
+    let branch = branch.map_or_else(current_branch, |name| Ok(name.to_string()))?;
     if !config.is_release_branch(&branch) {
         return Err(SampoError::Release(format!(
             "Branch '{}' is not configured for releases (allowed: {:?})",
@@ -822,10 +831,19 @@ pub fn run_release(root: &std::path::Path, dry_run: bool) -> Result<ReleaseOutpu
 
 /// Stabilize prerelease packages in the workspace, producing stable version numbers
 pub fn run_stabilize_release(root: &Path, dry_run: bool) -> Result<ReleaseOutput> {
+    stabilize_on(None, root, dry_run)
+}
+
+/// [`run_stabilize_release`] on `branch`, whatever is checked out, or on the current one when `None`.
+pub(crate) fn stabilize_on(
+    branch: Option<&str>,
+    root: &Path,
+    dry_run: bool,
+) -> Result<ReleaseOutput> {
     let workspace = discover_workspace(root)?;
     let config = Config::load(&workspace.root)?;
 
-    let branch = current_branch()?;
+    let branch = branch.map_or_else(current_branch, |name| Ok(name.to_string()))?;
     if !config.is_release_branch(&branch) {
         return Err(SampoError::Release(format!(
             "Branch '{}' is not configured for releases (allowed: {:?})",

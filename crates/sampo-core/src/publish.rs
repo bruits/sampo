@@ -86,11 +86,21 @@ pub fn run_publish(
     dry_run: bool,
     extra_args: &PublishExtraArgs,
 ) -> Result<PublishOutput> {
+    publish_on(None, root, dry_run, extra_args)
+}
+
+/// [`run_publish`] on `branch`, whatever is checked out, or on the current one when `None`.
+pub(crate) fn publish_on(
+    branch: Option<&str>,
+    root: &std::path::Path,
+    dry_run: bool,
+    extra_args: &PublishExtraArgs,
+) -> Result<PublishOutput> {
     let ws = discover_workspace(root)?;
     let config = Config::load(&ws.root)?;
     crate::mirror::validate_mirrors(&ws, &config)?;
 
-    let branch = current_branch()?;
+    let branch = branch.map_or_else(current_branch, |name| Ok(name.to_string()))?;
     if !config.is_release_branch(&branch) {
         return Err(SampoError::Release(format!(
             "Branch '{}' is not configured for publishing (allowed: {:?})",

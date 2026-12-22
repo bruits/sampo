@@ -2199,10 +2199,8 @@ dependencies = [
 name = "sampo-github-action"
 version = "0.25.0"
 dependencies = [
- "glob",
  "rustc-hash",
  "sampo-core",
- "semver",
  "tempfile",
  "thiserror",
 ]

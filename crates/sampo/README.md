@@ -110,13 +110,13 @@ Use `sampo add` to create a new changeset file. The command guides you through s
 
 #### 2. Prepare a release
 
-Run `sampo release` to process all pending changesets, bump package versions, and update changelogs. This can be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action).
+Run `sampo release` to process all pending changesets, bump package versions, and update changelogs. This can be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action), or [`sampo ci`](#any-ci).
 
 As long as the release is not finalized, you can continue to add changesets and re-run the `sampo release` command. Sampo will update package versions and pending changelogs accordingly.
 
 #### 3. Publish packages
 
-Finally, run `sampo publish` to publish updated packages to their respective registries, skipping versions already published, and tag the current versions. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action).
+Finally, run `sampo publish` to publish updated packages to their respective registries, skipping versions already published, and tag the current versions. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action), or [`sampo ci`](#any-ci).
 
 > [!IMPORTANT]
 > Always run `sampo release` before `sampo publish` to ensure versions are properly updated.
@@ -129,7 +129,7 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 
 #### 4. Distribute binaries
 
-If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the release of each version tag on the current commit, on GitHub, GitLab, Forgejo, or Gitea. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the release of each version tag on the current commit, on GitHub, GitLab, Forgejo, or Gitea. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries), or [`sampo ci`](#any-ci).
 
 > [!IMPORTANT]
 > Build the archives in your own workflow, and attach them to the release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input on GitHub, Forgejo, or Gitea. On GitLab, attach them as release links, each named after its file (e.g. `my-cli_linux_amd64.tar.gz`). A link can point to a file of the project's generic package registry.
@@ -137,11 +137,63 @@ If your packages ship binaries, run `sampo distribute` to send each release to t
 > [!TIP]
 > Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.
 
+#### Any CI
+
+`sampo ci auto` runs the same release flow as [Sampo GitHub Action](../sampo-github-action), for any CI that cannot run a GitHub Action. While changesets are pending, it opens or updates a release PR (a merge request on GitLab). Once that PR is merged, it publishes the packages, pushes their tags, and, with `--create-release`, creates a release for each tag. `sampo ci release`, `sampo ci publish`, and `sampo ci distribute` run one step each.
+
+For example, with [Woodpecker](https://woodpecker-ci.org) on a Forgejo repository, in `.woodpecker/release.yaml`:
+
+```yaml
+when:
+  - event: push
+    branch: main
+
+clone:
+  - name: git
+    image: woodpeckerci/plugin-git
+    settings:
+      depth: 0 # Changelogs need the whole history
+      partial: false
+      tags: true
+
+steps:
+  - name: release
+    image: rust:1
+    environment:
+      FORGEJO_TOKEN:
+        from_secret: forgejo_token
+      CARGO_REGISTRY_TOKEN:
+        from_secret: cargo_registry_token
+    commands:
+      - cargo install sampo
+      - sampo ci auto --create-release
+```
+
+On a self-hosted instance, also name it in the [`[forge]` section](#forge-section). A template for GitLab CI will follow.
+
+In GitHub Actions, GitLab CI, Forgejo Actions, and Gitea Actions, `sampo ci` writes to the repository the job runs on. There, `[forge]` and the [deprecated settings](#github-section) it replaces choose where changelogs link, and never where the run writes. In any other CI, `sampo ci` writes to the repository they name, or to the one of the `origin` remote. The `[distribute]` channels get the releases of that same repository, while a Homebrew tap written as `owner/repo` stays on the forge where changelogs link.
+
+The token of the forge comes from the same [variable](#forge-section) as for the other commands, but it must be able to push branches and tags, open pull requests, and create releases:
+
+| Forge            | Rights of the token                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------- |
+| GitHub           | `contents: write`, `pull-requests: write`, and `discussions: write` for `--open-discussion` |
+| GitLab           | An access token with the `api` and `write_repository` scopes, as `GITLAB_TOKEN`             |
+| Forgejo or Gitea | An access token with the `write:repository` scope, or the token of the job in Actions       |
+
+In Forgejo Actions, the token of the job cannot open a pull request on a private repository. There, set an access token as `FORGEJO_TOKEN` in the `env` of the step, because the runner overwrites one set on the workflow or the job.
+
+Git uses the credentials the checkout left first, and the token when there are none. In GitLab CI, `GITLAB_TOKEN` replaces the job token of the checkout, which cannot push by default. An `origin` remote over SSH keeps its own key.
+
+Run it on pushes to a release branch only. Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git. Set `SAMPO_RELEASE_BRANCH` if your CI checks out a detached commit and sets none of them.
+
+`--output <file>` appends two `key=value` lines to a file, for the steps that follow: `released` is `true` when a release PR was prepared or `sampo ci release` ran, and `published` when a tag or a release was published. Without it, they go to the file `GITHUB_OUTPUT` names, if any. `sampo ci distribute` writes neither. Keep the file outside the checkout, or ignored by git, so that no release PR includes it.
+
 #### Pre-release versions
 
 Run `sampo pre` to manage pre-release versions for one or more packages.
 
-While in pre-release mode, you can continue to add changesets and run `sampo release` and `sampo publish` as usual. Sampo preserves the consumed changesets in `.sampo/prerelease/`. Switching to a different label (for example, from `alpha` to `beta`) or merging the GitHub Action's stabilize PR restores them all back to `.sampo/changesets/`, and after `sampo pre exit` the next `sampo release` restores those of the exited packages and ships them at the version their pre-release reached (`1.1.0` after `1.1.0-alpha.1`), unless a changeset asks for more.
+While in pre-release mode, you can continue to add changesets and run `sampo release` and `sampo publish` as usual. Sampo preserves the consumed changesets in `.sampo/prerelease/`. Switching to a different label (for example, from `alpha` to `beta`) or merging the stabilize PR of the GitHub Action or `sampo ci` restores them all back to `.sampo/changesets/`, and after `sampo pre exit` the next `sampo release` restores those of the exited packages and ships them at the version their pre-release reached (`1.1.0` after `1.1.0-alpha.1`), unless a changeset asks for more.
 
 > [!NOTE]
 > In Java (Maven) projects, `SNAPSHOT` is not a valid label. Sampo only manages static release versions, and has no snapshot cycle. Use `alpha`, `beta`, `rc` or a milestone like `M1` instead.
@@ -245,7 +297,7 @@ url = "https://gitlab.example.com"
 
 If the `origin` remote is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`, set both `url` and `repository`, even when the instance is `https://github.com`.
 
-To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one.
+To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one. [`sampo ci`](#any-ci) also writes with it.
 
 | Forge   | Variable                     | In the forge's own CI                                        |
 | ------- | ---------------------------- | ------------------------------------------------------------ |
@@ -385,6 +437,7 @@ All commands should be run from the root of the repository:
 | `sampo release`    | Consume changesets, and prepare release(s) (bump versions and changelogs)                      |
 | `sampo publish`    | Publish packages to registries and tag current versions                                        |
 | `sampo distribute` | Send the binaries of released packages to the `[distribute]` channels, such as a Homebrew tap  |
+| `sampo ci`         | Run the release flow in any CI: release PR, publishing, tags, and releases                     |
 | `sampo update`     | Update Sampo CLI to the latest version. Optional: can be disabled with `--no-default-features` |
 
 For detailed command options, use `sampo help <command>` or `sampo <command> --help`.
@@ -398,6 +451,8 @@ Sampo uses standard exit codes to indicate command outcomes, making it easy to i
 | `0`       | Success — changes were made (or would be made with `--dry-run`) |
 | `1`       | Error — command failed                                          |
 | `2`       | No changes — command succeeded but no action was needed         |
+
+`sampo ci` returns `0` in that last case too, since most CIs take any other code for a failure.
 
 ## Alternatives
 
