@@ -141,3 +141,38 @@ fn which_git() -> PathBuf {
         .find(|candidate| candidate.is_file())
         .expect("git on PATH")
 }
+
+const PRIVATE_GEMSPEC: &str = "Gem::Specification.new do |spec|\n  spec.name = \"private\"\n  \
+     spec.version = \"1.0.0\"\n  \
+     spec.metadata[\"allowed_push_host\"] = \"https://gems.example.com\"\nend\n";
+
+/// Commit a gem for a private gem server, next to what `root` holds, with a `gem` stub that logs
+/// its arguments.
+pub fn private_gem(root: &Path) -> std::sync::MutexGuard<'static, ()> {
+    let bin = root.join("fake-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let gem = bin.join("gem");
+    fs::write(
+        &gem,
+        format!(
+            "#!/bin/sh\nprintf 'gem %s\\n' \"$*\" >> '{}'\nexit 0\n",
+            root.join("argv.log").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gem, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("private.gemspec"), PRIVATE_GEMSPEC).unwrap();
+
+    let guard = use_only(&bin);
+    commit_repo(root, "");
+    guard
+}
+
+/// How many times the `gem` stub of [`private_gem`] was asked to push.
+pub fn pushes(root: &Path) -> usize {
+    fs::read_to_string(root.join("argv.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("gem push"))
+        .count()
+}
