@@ -164,7 +164,9 @@ The `.sampo/config.toml` file allows you to customize Sampo's behavior. Example 
 default_branch = "main"
 release_branches = ["3.x"]
 
-[github]
+[forge]
+kind = "github"
+url = "https://github.com"
 repository = "owner/repo"
 
 [changesets]
@@ -225,9 +227,35 @@ bucket = "my-releases"
 
 `tag_unpublished`: Which unpublishable packages `sampo publish` tags (default: `true`, all of them). Set it to `false` to tag none, or to a list of patterns, matched like `packages.ignore`, to tag only those matching one.
 
+### `[forge]` section
+
+The forge that hosts the repository, where changelogs link commits and Sampo looks up their authors. You can often leave it out: Sampo recognises GitHub, GitLab, Forgejo, and Gitea from their own CI, and from an `origin` remote on github.com, gitlab.com, codeberg.org, or gitea.com. In the CI of another forge, an `origin` remote on github.com still means GitHub. Outside its CI, a self-hosted instance has to be named:
+
+```toml
+[forge]
+kind = "gitlab"
+url = "https://gitlab.example.com"
+```
+
+`kind`: What the instance runs, `"github"`, `"gitlab"`, `"forgejo"`, or `"gitea"`. Required for a self-hosted instance.
+
+`url`: The web address of the instance, with its path if it has one (e.g. `https://example.com/gitlab`). If not set, Sampo takes it from the CI or the `origin` remote.
+
+`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`.
+
+If the `origin` remote is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`, set both `url` and `repository`, even when the instance is `https://github.com`.
+
+> [!NOTE]
+> In a GitHub, Forgejo, or Gitea Actions job, commit author lookups and `sampo distribute` send `GITHUB_TOKEN` only to the instance the job runs on. To reach another GitHub instance from there, set `GH_TOKEN` to a token of that instance, and never to the job's own.
+
 ### `[github]` section
 
-`repository`: The GitHub repository slug in the format "owner/repo". If not set, Sampo uses the `GITHUB_REPOSITORY` environment variable or attempts to detect it from the `origin` git remote. This setting is used to enrich changelog messages with commit hash links and author acknowledgments, especially for first-time contributors.
+> [!WARNING]
+> This section is deprecated and will stop working in Sampo 1.0. When it is used, Sampo prints the `[forge]` lines to write instead, or tells you to remove it when Sampo finds the same repository without it. Setting both sections is an error.
+
+`repository`: The GitHub repository slug in the format "owner/repo".
+
+The `GITHUB_REPOSITORY` environment variable is deprecated in the same way when you set it yourself in GitLab CI, or when the `origin` remote is on gitlab.com, codeberg.org, or gitea.com. A `[forge]` section that sets `kind` and `repository` takes precedence over it.
 
 ### `[changesets]` section
 
@@ -238,9 +266,9 @@ bucket = "my-releases"
 > [!WARNING]
 > Commit hash links and author acknowledgments won't work in shallow clones or CI environments where the full git history is not available.
 
-`show_commit_hash`: Whether to include commit hash links in changelog entries (default: `true`). When enabled, changelog entries include clickable commit hash links that point to the commit on GitHub.
+`show_commit_hash`: Whether to include commit hash links in changelog entries (default: `true`). When enabled, changelog entries include clickable commit hash links that point to the commit on the repository's forge (see [`[forge]`](#forge-section)).
 
-`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries include author acknowledgments with special messages for first-time contributors.
+`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries include author acknowledgments with special messages for first-time contributors. On GitHub, they name the author's account. On other forges, they give the Git author name.
 
 `exclude_acknowledgments`: GitHub usernames or Git author names to leave out of acknowledgments, matched case-insensitively (default: `[]`). Sampo thanks the Git author name when it can't resolve the GitHub username, so list both, e.g. `exclude_acknowledgments = ["octocat", "The Octocat"]`.
 

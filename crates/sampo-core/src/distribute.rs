@@ -185,7 +185,7 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
                     if github.has_token() {
                         ""
                     } else {
-                        " If the repository is private, its releases need GITHUB_TOKEN or GH_TOKEN to be read."
+                        " If the repository is private, set GH_TOKEN to a token that can read its releases."
                     }
                 )),
                 Err(error) => Err(error.to_string()),

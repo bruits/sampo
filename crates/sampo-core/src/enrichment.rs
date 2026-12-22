@@ -3,9 +3,10 @@
 //! Enriches changeset messages with commit links and author thanks using a fallback strategy:
 //! GitHub API (with token) → GitHub public API → Git author name.
 //!
-//! Repository detection: config override → GITHUB_REPOSITORY env → git remote origin.
+//! Only GitHub is asked who wrote a commit.
 
 use crate::USER_AGENT;
+use crate::forge::{Forge, ForgeKind};
 use serde::Deserialize;
 use std::path::Path;
 use std::process::Command;
@@ -25,10 +26,10 @@ pub enum AcknowledgmentStyle {
 }
 
 impl AcknowledgmentStyle {
-    fn render(self, login: &str) -> String {
+    fn render(self, login: &str, forge: &Forge) -> String {
         match self {
             Self::Mention => format!("@{login}"),
-            Self::Link => format!("[@{login}](https://github.com/{login})"),
+            Self::Link => format!("[@{login}]({})", forge.user_url(login)),
         }
     }
 }
@@ -98,74 +99,13 @@ pub fn get_commit_hash_for_path(repo_root: &Path, file_path: &Path) -> Option<St
     }
 }
 
-/// Detect GitHub repository slug from Git remote
-pub fn detect_github_repo_slug(repo_root: &Path) -> Option<String> {
-    detect_github_repo_slug_with_config(repo_root, None)
-}
-
-/// Detect GitHub repository slug with optional config override
-pub fn detect_github_repo_slug_with_config(
-    repo_root: &Path,
-    config_repo: Option<&str>,
-) -> Option<String> {
-    // 1. If explicitly configured, use that
-    if let Some(repo) = config_repo {
-        return Some(repo.to_string());
-    }
-
-    // 2. Try GITHUB_REPOSITORY environment variable (useful in GitHub Actions)
-    if let Ok(github_repo) = std::env::var("GITHUB_REPOSITORY")
-        && !github_repo.is_empty()
-    {
-        return Some(github_repo);
-    }
-
-    // 3. Try to extract from git remote
-    let output = Command::new("git")
-        .current_dir(repo_root)
-        .args(["remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let binding = String::from_utf8_lossy(&output.stdout);
-    let url = binding.trim();
-
-    // Parse GitHub URLs (both HTTPS and SSH)
-    parse_github_url(url)
-}
-
-/// Parse GitHub repository slug from various URL formats
-fn parse_github_url(url: &str) -> Option<String> {
-    // HTTPS: https://github.com/owner/repo.git or https://github.com/owner/repo
-    if let Some(rest) = url.strip_prefix("https://github.com/") {
-        let without_git = rest.strip_suffix(".git").unwrap_or(rest);
-        if without_git.split('/').count() >= 2 {
-            return Some(without_git.to_string());
-        }
-    }
-
-    // SSH: git@github.com:owner/repo.git
-    if let Some(rest) = url.strip_prefix("git@github.com:") {
-        let without_git = rest.strip_suffix(".git").unwrap_or(rest);
-        if without_git.split('/').count() >= 2 {
-            return Some(without_git.to_string());
-        }
-    }
-
-    None
-}
-
 /// Enrich a changeset message with commit information and author acknowledgments
 pub fn enrich_changeset_message(
     message: &str,
     commit_hash: &str,
     workspace: &Path,
-    repo_slug: Option<&str>,
-    github_token: Option<&str>,
+    forge: Option<&Forge>,
+    token: Option<&str>,
     show_commit_hash: bool,
     acknowledgments: Option<Acknowledgments<'_>>,
 ) -> String {
@@ -178,8 +118,8 @@ pub fn enrich_changeset_message(
         message,
         commit_hash,
         workspace,
-        repo_slug,
-        github_token,
+        forge,
+        token,
         show_commit_hash,
         acknowledgments,
     ))
@@ -190,22 +130,22 @@ async fn enrich_changeset_message_async(
     message: &str,
     commit_hash: &str,
     workspace: &Path,
-    repo_slug: Option<&str>,
-    github_token: Option<&str>,
+    forge: Option<&Forge>,
+    token: Option<&str>,
     show_commit_hash: bool,
     acknowledgments: Option<Acknowledgments<'_>>,
 ) -> String {
     let commit = get_commit_info_for_hash(workspace, commit_hash);
 
     let commit_prefix = if show_commit_hash {
-        build_commit_prefix(&commit, repo_slug)
+        build_commit_prefix(&commit, forge)
     } else {
         String::new()
     };
 
     let acknowledgment_suffix = match acknowledgments {
         Some(acknowledgments) => {
-            build_acknowledgment_suffix(&commit, repo_slug, github_token, acknowledgments).await
+            build_acknowledgment_suffix(&commit, forge, token, acknowledgments).await
         }
         None => String::new(),
     };
@@ -241,13 +181,10 @@ fn get_commit_info_for_hash(repo_root: &Path, commit_hash: &str) -> Option<Commi
 }
 
 /// Build commit prefix for enhanced messages
-fn build_commit_prefix(commit: &Option<CommitInfo>, repo_slug: Option<&str>) -> String {
+fn build_commit_prefix(commit: &Option<CommitInfo>, forge: Option<&Forge>) -> String {
     if let Some(commit) = commit {
-        if let Some(slug) = repo_slug {
-            format!(
-                "[{}](https://github.com/{}/commit/{}) ",
-                commit.short_sha, slug, commit.sha
-            )
+        if let Some(forge) = forge {
+            format!("[{}]({}) ", commit.short_sha, forge.commit_url(&commit.sha))
         } else {
             format!("{} ", commit.short_sha)
         }
@@ -259,8 +196,8 @@ fn build_commit_prefix(commit: &Option<CommitInfo>, repo_slug: Option<&str>) -> 
 /// Build acknowledgment suffix for enhanced messages
 async fn build_acknowledgment_suffix(
     commit: &Option<CommitInfo>,
-    repo_slug: Option<&str>,
-    github_token: Option<&str>,
+    forge: Option<&Forge>,
+    token: Option<&str>,
     acknowledgments: Acknowledgments<'_>,
 ) -> String {
     let Some(commit) = commit else {
@@ -270,15 +207,17 @@ async fn build_acknowledgment_suffix(
         return String::new();
     }
     let style = acknowledgments.style;
+    // The lookups below speak GitHub's API, and a token goes to no other forge.
+    let forge = forge.filter(|forge| forge.kind == ForgeKind::GitHub);
 
     // If we have both GitHub repo and token, try to get GitHub user info with first contribution detection
-    if let (Some(slug), Some(token)) = (repo_slug, github_token)
-        && let Some(github_user) = get_github_user_for_commit(slug, &commit.sha, token).await
+    if let (Some(forge), Some(token)) = (forge, token)
+        && let Some(github_user) = get_github_user_for_commit(forge, &commit.sha, token).await
     {
         if acknowledgments.excludes(&github_user.login) {
             return String::new();
         }
-        let handle = style.render(&github_user.login);
+        let handle = style.render(&github_user.login, forge);
         return if github_user.is_first_contribution {
             format!(" — Thanks {handle} for your first contribution 🎉!")
         } else {
@@ -286,15 +225,14 @@ async fn build_acknowledgment_suffix(
         };
     }
 
-    // If we have repo_slug but no token, we can still try to get the GitHub user from commit API
-    // (public commits are accessible without auth for public repos)
-    if let Some(slug) = repo_slug
-        && let Some(github_user) = get_github_user_for_commit_public(slug, &commit.sha).await
+    // Public repositories serve their commits without a token
+    if let Some(forge) = forge
+        && let Some(github_user) = get_github_user_for_commit_public(forge, &commit.sha).await
     {
         if acknowledgments.excludes(&github_user.login) {
             return String::new();
         }
-        return format!(" — Thanks {}!", style.render(&github_user.login));
+        return format!(" — Thanks {}!", style.render(&github_user.login, forge));
     }
 
     // Fallback to just the Git author name
@@ -303,13 +241,13 @@ async fn build_acknowledgment_suffix(
 
 /// Get GitHub user information for a commit
 async fn get_github_user_for_commit(
-    repo_slug: &str,
+    forge: &Forge,
     commit_sha: &str,
     token: &str,
 ) -> Option<GitHubUserInfo> {
     let commit_url = format!(
-        "https://api.github.com/repos/{}/commits/{}",
-        repo_slug, commit_sha
+        "{}/repos/{}/commits/{}",
+        forge.api_url, forge.repository, commit_sha
     );
 
     let commit_json = github_api_get(&commit_url, token).await?;
@@ -317,7 +255,7 @@ async fn get_github_user_for_commit(
     let login = commit.author?.login;
 
     // Check if first contribution when we have a token
-    let is_first_contribution = check_first_contribution(repo_slug, &login, token).await;
+    let is_first_contribution = check_first_contribution(forge, &login, token).await;
 
     Some(GitHubUserInfo {
         login,
@@ -327,12 +265,12 @@ async fn get_github_user_for_commit(
 
 /// Get GitHub user information for a commit from public API (no token required)
 async fn get_github_user_for_commit_public(
-    repo_slug: &str,
+    forge: &Forge,
     commit_sha: &str,
 ) -> Option<GitHubUserInfo> {
     let commit_url = format!(
-        "https://api.github.com/repos/{}/commits/{}",
-        repo_slug, commit_sha
+        "{}/repos/{}/commits/{}",
+        forge.api_url, forge.repository, commit_sha
     );
 
     let commit_json = github_api_get_public(&commit_url).await?;
@@ -346,14 +284,14 @@ async fn get_github_user_for_commit_public(
 }
 
 /// Check if a user is making their first contribution to a repository
-async fn check_first_contribution(repo_slug: &str, login: &str, token: &str) -> bool {
+async fn check_first_contribution(forge: &Forge, login: &str, token: &str) -> bool {
     const PER_PAGE: u32 = 100;
     const MAX_PAGES: u32 = 20; // Safety bound to avoid excessive paging
 
     for page in 1..=MAX_PAGES {
         let contributors_url = format!(
-            "https://api.github.com/repos/{}/contributors?per_page={}&page={}&anon=true",
-            repo_slug, PER_PAGE, page
+            "{}/repos/{}/contributors?per_page={}&page={}&anon=true",
+            forge.api_url, forge.repository, PER_PAGE, page
         );
 
         let Some(body) = github_api_get(&contributors_url, token).await else {
@@ -449,30 +387,129 @@ mod tests {
         excluded: &[],
     };
 
-    #[test]
-    fn parse_github_url_https() {
-        assert_eq!(
-            parse_github_url("https://github.com/owner/repo.git"),
-            Some("owner/repo".to_string())
+    fn forge(kind: ForgeKind, web_url: &str, api_url: &str, repository: &str) -> Forge {
+        Forge {
+            kind,
+            web_url: web_url.into(),
+            api_url: api_url.into(),
+            repository: repository.into(),
+        }
+    }
+
+    /// GitHub with an API nothing answers at, so that lookups fail without leaving the machine.
+    fn github(repository: &str) -> Forge {
+        forge(
+            ForgeKind::GitHub,
+            "https://github.com",
+            "http://127.0.0.1:9",
+            repository,
+        )
+    }
+
+    fn commit(author_name: &str) -> Option<CommitInfo> {
+        Some(CommitInfo {
+            sha: "abcd1234".to_string(),
+            short_sha: "abcd".to_string(),
+            author_name: author_name.to_string(),
+        })
+    }
+
+    fn stand_in(
+        requests: usize,
+        answer: fn(&str) -> &'static str,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            (0..requests)
+                .map(|_| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut head = Vec::new();
+                    let mut buffer = [0u8; 1024];
+                    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => head.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_lowercase();
+                    let body = answer(head.split(' ').nth(1).unwrap_or_default());
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                    head
+                })
+                .collect()
+        });
+        (url, served)
+    }
+
+    #[tokio::test]
+    async fn credits_ask_the_api_the_github_forge_names() {
+        let (api_url, served) = stand_in(2, |path| {
+            if path.starts_with("/repos/owner/repo/contributors") {
+                r#"[{"login":"octocat","contributions":1}]"#
+            } else {
+                r#"{"author":{"login":"octocat"}}"#
+            }
+        });
+        let enterprise = forge(
+            ForgeKind::GitHub,
+            "https://ghe.example.com",
+            &api_url,
+            "owner/repo",
         );
+
+        let link = Acknowledgments {
+            style: AcknowledgmentStyle::Link,
+            ..MENTION
+        };
+        let suffix =
+            build_acknowledgment_suffix(&commit("Author"), Some(&enterprise), Some("secret"), link)
+                .await;
+
         assert_eq!(
-            parse_github_url("https://github.com/owner/repo"),
-            Some("owner/repo".to_string())
+            suffix,
+            " — Thanks [@octocat](https://ghe.example.com/octocat) for your first contribution 🎉!"
+        );
+        let requests = served.join().unwrap();
+        assert!(requests[0].starts_with("get /repos/owner/repo/commits/abcd1234 "));
+        assert!(requests[1].starts_with("get /repos/owner/repo/contributors?"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.contains("authorization: bearer secret"))
         );
     }
 
-    #[test]
-    fn parse_github_url_ssh() {
-        assert_eq!(
-            parse_github_url("git@github.com:owner/repo.git"),
-            Some("owner/repo".to_string())
-        );
-    }
+    #[tokio::test]
+    async fn another_forge_is_linked_but_never_asked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
 
-    #[test]
-    fn parse_github_url_invalid() {
-        assert_eq!(parse_github_url("https://gitlab.com/owner/repo.git"), None);
-        assert_eq!(parse_github_url("not-a-url"), None);
+        for kind in [ForgeKind::Forgejo, ForgeKind::Gitea, ForgeKind::GitLab] {
+            let other = forge(kind, "https://git.example.com", &api_url, "owner/repo");
+            for token in [Some("secret"), None] {
+                let suffix =
+                    build_acknowledgment_suffix(&commit("Author"), Some(&other), token, MENTION)
+                        .await;
+                assert_eq!(suffix, " — Thanks Author!");
+            }
+            assert!(
+                build_commit_prefix(&commit("Author"), Some(&other))
+                    .starts_with("[abcd](https://git.example.com/owner/repo/")
+            );
+        }
+
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -483,7 +520,7 @@ mod tests {
             author_name: "Author".to_string(),
         });
 
-        let prefix = build_commit_prefix(&commit, Some("owner/repo"));
+        let prefix = build_commit_prefix(&commit, Some(&github("owner/repo")));
         assert_eq!(
             prefix,
             "[abcd](https://github.com/owner/repo/commit/abcd1234) "
@@ -558,7 +595,7 @@ mod tests {
             "fix: resolve critical bug",
             &commit_hash,
             repo_path,
-            Some("owner/repo"),
+            Some(&github("owner/repo")),
             None, // no GitHub token for this test
             true, // show commit hash
             Some(MENTION),
@@ -583,7 +620,7 @@ mod tests {
             "fix: resolve critical bug",
             &commit_hash,
             repo_path,
-            Some("owner/repo"),
+            Some(&github("owner/repo")),
             None,
             false, // no commit hash
             None,
@@ -599,7 +636,7 @@ mod tests {
             "fix: resolve critical bug",
             &commit_hash,
             repo_path,
-            Some("owner/repo"),
+            Some(&github("owner/repo")),
             None,
             true,
             Some(Acknowledgments {
@@ -822,23 +859,11 @@ mod tests {
         assert!(result.is_none(), "Should return None for invalid requests");
     }
 
-    #[test]
-    fn test_parse_github_url_edge_cases() {
-        // Test edge cases for GitHub URL parsing
-        assert_eq!(parse_github_url(""), None);
-        assert_eq!(parse_github_url("https://github.com/"), None);
-        assert_eq!(parse_github_url("git@github.com:"), None);
-        assert_eq!(parse_github_url("https://github.com/user"), None); // Missing repo
-        assert_eq!(
-            parse_github_url("https://github.com/user/repo/extra/path"),
-            Some("user/repo/extra/path".to_string())
-        );
-    }
-
     #[tokio::test]
     async fn test_check_first_contribution_no_token() {
         // Test check_first_contribution without valid token
-        let result = check_first_contribution("bruits/sampo", "testuser", "invalid_token").await;
+        let result =
+            check_first_contribution(&github("bruits/sampo"), "testuser", "invalid_token").await;
         // Should return false (conservative default) when API calls fail
         assert!(!result, "Should return false when API calls fail");
     }
@@ -858,33 +883,16 @@ mod tests {
 
         // Test with empty commit
         let result =
-            build_acknowledgment_suffix(&None, Some("owner/repo"), Some("token"), MENTION).await;
+            build_acknowledgment_suffix(&None, Some(&github("owner/repo")), Some("token"), MENTION)
+                .await;
         assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_detect_github_repo_slug_with_config_override() {
-        // Test that explicit config overrides git remote detection
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let repo_path = temp_dir.path();
-
-        // Even without git repo, explicit config should work
-        let result = detect_github_repo_slug_with_config(repo_path, Some("explicit/repo"));
-        assert_eq!(result, Some("explicit/repo".to_string()));
-
-        // Test that None config falls back to git detection (which will fail in this case)
-        let result = detect_github_repo_slug_with_config(repo_path, None);
-        // Note: this might return env var if GITHUB_REPOSITORY is set, but that's OK
-        // The important thing is explicit config overrides everything
-        assert!(result.is_none() || result.is_some());
     }
 
     #[tokio::test]
     async fn test_get_github_user_for_commit_public() {
         // Test public API access (should fail gracefully with invalid repo)
-        let result = get_github_user_for_commit_public("invalid/repo", "invalid_sha").await;
+        let result =
+            get_github_user_for_commit_public(&github("invalid/repo"), "invalid_sha").await;
         assert!(result.is_none(), "Should return None for invalid requests");
     }
 
@@ -910,9 +918,13 @@ mod tests {
 
     #[test]
     fn link_style_credits_without_mentioning() {
-        assert_eq!(AcknowledgmentStyle::Mention.render("octocat"), "@octocat");
+        let forge = github("owner/repo");
         assert_eq!(
-            AcknowledgmentStyle::Link.render("octocat"),
+            AcknowledgmentStyle::Mention.render("octocat", &forge),
+            "@octocat"
+        );
+        assert_eq!(
+            AcknowledgmentStyle::Link.render("octocat", &forge),
             "[@octocat](https://github.com/octocat)"
         );
     }
@@ -927,7 +939,8 @@ mod tests {
 
         // Test with repo_slug but no token (should try public API, fall back to Git author)
         let result =
-            build_acknowledgment_suffix(&commit, Some("invalid/repo"), None, MENTION).await;
+            build_acknowledgment_suffix(&commit, Some(&github("invalid/repo")), None, MENTION)
+                .await;
         assert_eq!(result, " — Thanks Test Author!");
 
         // Test with neither repo nor token

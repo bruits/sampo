@@ -101,10 +101,12 @@ A helpful description of the change, to be read by your users.
 const DEFAULT_CONFIG: &str = r#"# Sampo configuration
 version = 1
 
-[github]
-# By default, Sampo tries to infer the repository from the git remote.
-# You can override or clarify it here if needed.
-# repository = "owner/repo"
+[forge]
+# Where the repository lives. By default, Sampo infers it from the CI or the git remote.
+# Outside its CI, a self-hosted instance needs its kind: github, gitlab, forgejo, or gitea.
+# kind = "gitlab"
+# url = "https://gitlab.example.com"
+# repository = "group/project"
 
 [changelog]
 # Options for release notes generation.
@@ -169,6 +171,18 @@ mod tests {
             message.contains("no packages could be discovered"),
             "a manifest without packages is not a missing manifest: {message}"
         );
+    }
+
+    #[test]
+    fn init_presents_the_forge_section() {
+        let temp = tempfile::tempdir().unwrap();
+        super::init_at_root(temp.path()).unwrap();
+
+        let config = fs::read_to_string(temp.path().join(".sampo/config.toml")).unwrap();
+        assert!(config.contains("[forge]"), "{config}");
+        assert!(!config.contains("[github]"), "{config}");
+        let config = sampo_core::Config::load(temp.path()).unwrap();
+        assert_eq!(config.forge, sampo_core::ForgeConfig::default());
     }
 
     #[test]

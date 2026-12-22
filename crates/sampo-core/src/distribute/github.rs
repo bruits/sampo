@@ -1,6 +1,6 @@
 use crate::Config;
-use crate::enrichment::detect_github_repo_slug_with_config;
 use crate::errors::{Result, SampoError};
+use crate::forge::{Forge, ForgeKind};
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -112,30 +112,31 @@ pub(super) struct GitHub {
 
 impl GitHub {
     pub fn new(root: &Path, config: &Config) -> Result<Self> {
-        let slug = detect_github_repo_slug_with_config(root, config.github_repository.as_deref())
-            .ok_or_else(|| {
-                SampoError::GitHub(
-                    "cannot tell which GitHub repository holds the releases: set [github] repository in .sampo/config.toml".into(),
-                )
-            })?;
+        let forge = match Forge::resolve(root, config) {
+            Some(forge) if forge.kind == ForgeKind::GitHub => forge,
+            Some(forge) => {
+                return Err(SampoError::GitHub(format!(
+                    "`sampo distribute` reads GitHub releases only, and this repository is on {} ({}). If its releases are on GitHub, set kind = \"github\", url, and repository under [forge] in .sampo/config.toml",
+                    forge.kind, forge.web_url
+                )));
+            }
+            None => {
+                return Err(SampoError::GitHub(
+                    "cannot tell which GitHub repository holds the releases: set kind = \"github\", url, and repository under [forge] in .sampo/config.toml".into(),
+                ));
+            }
+        };
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
             .user_agent(crate::USER_AGENT)
             .build()
             .map_err(|e| SampoError::GitHub(format!("failed to build HTTP client: {e}")))?;
-        let api_url = std::env::var("GITHUB_API_URL")
-            .ok()
-            .filter(|url| !url.is_empty())
-            .map(|url| url.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| "https://api.github.com".to_string());
-        let token = ["GITHUB_TOKEN", "GH_TOKEN"]
-            .into_iter()
-            .find_map(|key| std::env::var(key).ok().filter(|token| !token.is_empty()));
+        let token = forge.token();
 
         Ok(Self {
             client,
-            api_url,
-            slug,
+            api_url: forge.api_url,
+            slug: forge.repository,
             token,
             repository: OnceCell::new(),
         })

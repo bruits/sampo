@@ -417,6 +417,25 @@ fn reports_every_failure_after_trying_every_release() {
 }
 
 #[test]
+fn refuses_a_repository_on_another_forge() {
+    let fixture = Fixture::new(Vec::new());
+    fixture.configure(
+        "package = \"npm/tool\"\n[forge]\nkind = \"gitlab\"\nurl = \"http://127.0.0.1:9\"\nrepository = \"group/project\"",
+    );
+    fixture.tag("tool-v1.0.0");
+
+    let error = run_distribute(fixture.root(), false, &[])
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains("this repository is on GitLab (http://127.0.0.1:9)")
+            && error.contains("under [forge] in .sampo/config.toml"),
+        "{error}"
+    );
+}
+
+#[test]
 fn checks_the_entries_against_the_workspace() {
     let fixture = Fixture::new(Vec::new());
     check_distribute_config(fixture.root()).unwrap();

@@ -9,11 +9,11 @@ use crate::types::{
     Workspace, format_ambiguity_options,
 };
 use crate::{
-    AcknowledgmentStyle, Acknowledgments,
+    AcknowledgmentStyle, Acknowledgments, Forge,
     changeset::{ChangesetInfo, parse_changeset, render_changeset_markdown_with_tags},
     config::{AutomaticEntries, BumpDependents, Config},
-    current_branch, detect_github_repo_slug_with_config, discover_workspace,
-    enrich_changeset_message, get_commit_hash_for_path, load_changesets,
+    current_branch, discover_workspace, enrich_changeset_message, get_commit_hash_for_path,
+    load_changesets,
     publish::package_tag_exists,
 };
 use chrono::{DateTime, FixedOffset, Local, Utc};
@@ -1788,11 +1788,8 @@ fn compute_initial_bumps(
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
     let mut used_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
 
-    // Resolve GitHub repo slug once if available (config, env or origin remote)
-    let repo_slug = detect_github_repo_slug_with_config(&ws.root, cfg.github_repository.as_deref());
-    let github_token = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("GH_TOKEN").ok());
+    let forge = Forge::resolve(&ws.root, cfg);
+    let token = forge.as_ref().and_then(Forge::token);
 
     for cs in changesets {
         let mut consumed_changeset = false;
@@ -1823,8 +1820,8 @@ fn compute_initial_bumps(
                         &cs.message,
                         &hash,
                         &ws.root,
-                        repo_slug.as_deref(),
-                        github_token.as_deref(),
+                        forge.as_ref(),
+                        token.as_deref(),
                         cfg.changelog_show_commit_hash,
                         cfg.changelog_show_acknowledgments
                             .then_some(Acknowledgments {

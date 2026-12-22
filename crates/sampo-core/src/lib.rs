@@ -5,6 +5,7 @@ pub mod distribute;
 pub mod enrichment;
 pub mod errors;
 pub mod filters;
+pub mod forge;
 pub mod git;
 pub mod markdown;
 pub mod mirror;
@@ -25,18 +26,20 @@ pub use changeset::{
     render_changeset_markdown_with_tags,
 };
 pub use config::{
-    AurPackage, AutomaticEntries, BumpDependents, Config, HomebrewTap, PackageSelection, S3Bucket,
+    AurPackage, AutomaticEntries, BumpDependents, Config, ForgeConfig, HomebrewTap,
+    PackageSelection, S3Bucket,
 };
 pub use distribute::{DistributeOutput, check_distribute_config, run_distribute};
 pub use enrichment::{
-    AcknowledgmentStyle, Acknowledgments, CommitInfo, GitHubUserInfo, detect_github_repo_slug,
-    detect_github_repo_slug_with_config, enrich_changeset_message, get_commit_hash_for_path,
+    AcknowledgmentStyle, Acknowledgments, CommitInfo, GitHubUserInfo, enrich_changeset_message,
+    get_commit_hash_for_path,
 };
 pub use errors::{Result, SampoError, WorkspaceError};
 pub use filters::{
     filter_members, list_visible_packages, should_ignore_package, should_tag_unpublished,
     wildcard_match,
 };
+pub use forge::{Forge, ForgeKind};
 pub use git::current_branch;
 pub use markdown::format_markdown_list_item;
 pub use mirror::{mirror_parents, refuse_mirror_changesets, validate_mirrors};
