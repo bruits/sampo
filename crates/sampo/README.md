@@ -171,7 +171,7 @@ steps:
 
 Run it on pushes to a release branch only, with the whole history and its tags. On a self-hosted instance, also name it in the [`[forge]` section](#forge-section). On GitLab, use the [job template](#gitlab-ci).
 
-In GitHub Actions, GitLab CI, Forgejo Actions, and Gitea Actions, `sampo ci` always writes to the repository the job runs on, and `[forge]` only chooses where changelogs link. In any other CI, it writes to the repository `[forge]` names, or to the one of the `origin` remote.
+In GitHub Actions, GitLab CI, Forgejo Actions, and Gitea Actions, `sampo ci` always writes to the repository the job runs on. There, `[forge]` only chooses where changelogs link, and where a Homebrew tap written as `owner/repo` is. In any other CI, it writes to the repository `[forge]` names, or to the one of the `origin` remote.
 
 The token of the forge comes from the same [variable](#forge-section) as for the other commands, but it must be able to push branches and tags, open pull requests, and create releases:
 
@@ -179,11 +179,11 @@ The token of the forge comes from the same [variable](#forge-section) as for the
 | ---------------- | ------------------------------------------------------------------------------------------- |
 | GitHub           | `contents: write`, `pull-requests: write`, and `discussions: write` for `--open-discussion` |
 | GitLab           | An access token with the `api` and `write_repository` scopes, as `GITLAB_TOKEN`             |
-| Forgejo or Gitea | An access token with the `write:repository` scope, or the token of the job in Actions       |
+| Forgejo or Gitea | An access token with the `write:repository` scope, or the token of the job in Actions, except on a private Forgejo repository |
 
-Git pushes with the credentials the checkout left, or with the token when there are none. Commits keep the Git identity of the job. Without one, their author is `github-actions[bot]` on GitHub, and `Sampo` elsewhere.
+Git pushes with the credentials the checkout left, or with the token when there are none. In GitLab CI, `GITLAB_TOKEN` replaces the job token of the checkout. Commits keep the Git identity of the job. Without one, their author is `github-actions[bot]` on GitHub, and `Sampo` elsewhere.
 
-Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git. Set `SAMPO_RELEASE_BRANCH` if your CI checks out a detached commit and sets none of them.
+Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git.
 
 `--output <file>` appends two `key=value` lines to a file, for the steps that follow: `released` is `true` when a release PR was prepared or `sampo ci release` ran, and `published` when a tag or a release was published. Without it, they go to the file `GITHUB_OUTPUT` names, if any.
 
@@ -205,7 +205,7 @@ Then add these variables under **Settings > CI/CD > Variables**, masked and prot
 
 GitLab gives protected variables only to pipelines on protected branches and tags, so protect every branch you release from. The default branch is protected unless you changed it.
 
-The `sampo` job runs `sampo ci auto` in every pipeline of the default branch. On a self-hosted instance, only the commands you run outside its CI need a [`[forge]` section](#forge-section).
+The `sampo` job runs `sampo ci auto` in every pipeline of the default branch.
 
 | Input            | Default  | Description                                                                                          |
 | ---------------- | -------- | ---------------------------------------------------------------------------------------------------- |
@@ -244,7 +244,7 @@ Without `GITLAB_TOKEN`, Sampo falls back to the job's own `CI_JOB_TOKEN`, which 
 
 #### Checking pull requests
 
-`sampo ci check` looks for new changesets in a pull request, or a merge request on GitLab. It shows what they would release in the log of the job, and in one comment that it keeps up to date. A malformed changeset fails the job, and so does a pull request without one with `--require`. Release PRs pass, unless they come from a fork. The check does not look for the packages, so it accepts a changeset for one that does not exist, which stops the next release.
+`sampo ci check` looks for new changesets in a pull request, or a merge request on GitLab. It shows what they would release in the log of the job, and in one comment that it keeps up to date. A malformed changeset always fails the job. With `--require`, so does a pull request without a changeset. Release PRs pass, unless they come from a fork. The check does not look for the packages, so it accepts a changeset for one that does not exist, which stops the next release.
 
 In GitHub Actions, use [Sampo GitHub Action](../sampo-github-action):
 
@@ -298,7 +298,7 @@ In GitLab CI, set the `check` input of the [job template](#gitlab-ci) to `inform
 
 GitLab keeps a protected `GITLAB_TOKEN` from most merge requests, and the job's own token cannot comment, so the job only shows its result in the log and in its status. To also get the comment, create a second access token with the Reporter role and the `api` scope, and add it as `SAMPO_COMMENT_TOKEN`, masked but not protected. Anyone who can push a branch to the project can read that token, so keep `GITLAB_TOKEN` protected. A pipeline that runs in a fork gets neither. One that a maintainer starts in your project for a fork's merge request does get `SAMPO_COMMENT_TOKEN`, so read the changes first.
 
-Any other CI can run `sampo ci check` too. Woodpecker names the pull request itself. Elsewhere, pass its number with `--pr` (or `--mr`), which needs a token. Without a number, or without a token in the pipeline of the pull request, Sampo compares the commit with the target branch in git and leaves no comment, so fetch the history of both. It also needs a token there to tell a fork. An access token needs the `read:repository`, `write:issue`, and `read:user` scopes on Forgejo and Gitea.
+Any other CI can run `sampo ci check` too. Woodpecker names the pull request itself. Elsewhere, pass its number with `--pr` (or `--mr`), which needs a token. Without a number, or without a token in the pipeline of the pull request, Sampo compares the commit with the target branch in git and leaves no comment, so fetch the history of both. Without a token there, Sampo cannot tell a fork, whose pull request passes when its branch is named like that of a release PR. An access token needs the `read:repository`, `write:issue`, and `read:user` scopes on Forgejo and Gitea.
 
 #### Pre-release versions
 
