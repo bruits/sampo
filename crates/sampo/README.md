@@ -218,7 +218,7 @@ The `sampo` job runs `sampo ci auto` in every pipeline of the default branch.
 | `image`          | `rust:1` | Image of the jobs                                                                                    |
 | `version`        | Latest   | Version of Sampo to install. For reproducible pipelines, set it (e.g. `0.29.0`), and put a release tag (e.g. `cargo-sampo-v0.29.0`) in place of `main` in the URL |
 
-When the image has npm, the job installs Sampo from there, which takes Node.js 22 or later and glibc 2.39 or later, as in `node:24-trixie`. The plain `node:24` and Alpine images do not have it. Otherwise, it compiles Sampo with Cargo every time. An image that already has `sampo` skips the install.
+When the image has npm, the job installs Sampo from there, which takes Node.js 22 or later and glibc 2.28 or later, as in `node:24`. Alpine images do not have it. Otherwise, it compiles Sampo with Cargo every time. An image that already has `sampo` skips the install.
 
 To change anything else, such as `tags`, `before_script`, or `rules` to release from other branches, add a `sampo` job with these keys to your `.gitlab-ci.yml`. The jobs of later stages get the outputs of `sampo ci` as the variables `released` and `published`. Sampo stores the files of `release-assets` in the generic package registry of the project, and links them from the release.
 

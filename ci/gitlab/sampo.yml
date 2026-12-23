@@ -27,7 +27,7 @@ spec:
       description: "Stage of the jobs."
       default: deploy
     image:
-      description: "Image of the jobs. It needs git, the tools that publish your packages, and npm or Cargo to install Sampo. From npm, Sampo needs glibc 2.39 or later, as in `node:24-trixie`."
+      description: "Image of the jobs. It needs git, the tools that publish your packages, and npm or Cargo to install Sampo. From npm, Sampo needs glibc 2.28 or later, as in `node:24`, so not an Alpine image."
       default: rust:1
     version:
       description: "Version of Sampo to install, such as `0.29.0`, or the latest when empty. Ignored when the image already has a `sampo` command."
