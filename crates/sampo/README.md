@@ -125,7 +125,7 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 > Sampo calls the native tooling (`cargo`, `npm`, `mix`, `gleam`, `rebar3`, `pip`/`twine`, `composer`, `mvn`, `gem`/`bundle`, …) to publish, and to refresh committed lockfiles on release, so it must be on your `PATH`. In CI, also fetch the git tags, which tell Sampo what already reached a private registry.
 
 > [!TIP]
-> Use `--cargo-args`, `--npm-args`, `--hex-args`, `--pypi-args`, `--packagist-args`, `--maven-args`, or `--rubygems-args` to forward extra arguments to a specific ecosystem. Arguments after `--` are forwarded to all ecosystems. A package that gets `--dry-run` this way is neither published nor tagged.
+> Use `--cargo-args`, `--npm-args`, `--hex-args`, `--pypi-args`, `--packagist-args`, `--maven-args`, or `--rubygems-args` to forward extra arguments to a specific ecosystem, up to the next option of Sampo or `--`. Arguments after `--` are forwarded to all ecosystems. To forward an option that Sampo also has, attach it with `=`, and quote several arguments, as in `--cargo-args="--dry-run --locked"`. A package that gets `--dry-run` this way is neither published nor tagged, while the others are published for real.
 
 #### 4. Distribute binaries
 

@@ -7,9 +7,6 @@
     "url": "git+https://github.com/bruits/sampo.git"
   },
   "license": "MIT",
-  "bin": {
-    "sampo": "bin/sampo"
-  },
   "files": [
     "bin/sampo"
   ],

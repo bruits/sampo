@@ -12,7 +12,6 @@ mod ui;
 mod update;
 mod version_check;
 
-use clap::Parser;
 use cli::{Cli, Commands};
 use std::process::ExitCode;
 use version_check::VersionCheckResult;
@@ -53,7 +52,7 @@ fn exit_interrupted() -> ! {
 fn main() -> ExitCode {
     restore_cursor_on_interrupt();
 
-    let cli = Cli::parse();
+    let cli = Cli::from_argv(std::env::args_os()).unwrap_or_else(|error| error.exit());
 
     check_and_notify_update();
 
