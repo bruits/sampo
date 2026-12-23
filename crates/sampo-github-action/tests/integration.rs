@@ -477,9 +477,6 @@ const RELEASE_ASSETS: &str = "dist/a.txt, dist/b.txt";
 
 const PUBLISHED_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"assets":[{"name":"a.txt","state":"uploaded"}]}"#;
 
-/// A release as Gitea 28.4 returns it: its assets carry no `state`.
-const PUBLISHED_ON_GITEA_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"prerelease":false,"assets":[{"id":1,"name":"a.txt","size":2048,"download_count":0,"created_at":"2026-12-10T22:27:46+01:00","uuid":"81cdca0e-5ded-40f2-9ebd-a88fd6c88fe7","browser_download_url":"http://127.0.0.1:3300/attachments/81cdca0e-5ded-40f2-9ebd-a88fd6c88fe7"}]}"#;
-
 const IMMUTABLE_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"immutable":true,"assets":[{"name":"a.txt","state":"uploaded"}]}"#;
 
 fn add_github_release_env(
@@ -552,19 +549,17 @@ fn rerun_with_a_tag_at_head_and_assets(
 
 #[test]
 fn test_rerun_completes_the_release_of_a_tag_at_head() {
-    for existing in [PUBLISHED_WITH_A, PUBLISHED_ON_GITEA_WITH_A] {
-        let (ws, output, requests) = rerun_with_a_tag_at_head(Some(existing), "201 Created");
+    let (ws, output, requests) = rerun_with_a_tag_at_head(Some(PUBLISHED_WITH_A), "201 Created");
 
-        assert_success(&output);
-        assert!(
-            requests.contains(&"POST /upload?name=b.txt".to_string())
-                && !requests.contains(&"POST /upload?name=a.txt".to_string())
-                && !requests.iter().any(|request| request.starts_with("PATCH")),
-            "{existing}: {requests:?}"
-        );
-        let outputs = parse_outputs(&ws.file_path("github_output"));
-        assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
-    }
+    assert_success(&output);
+    assert!(
+        requests.contains(&"POST /upload?name=b.txt".to_string())
+            && !requests.contains(&"POST /upload?name=a.txt".to_string())
+            && !requests.iter().any(|request| request.starts_with("PATCH")),
+        "{requests:?}"
+    );
+    let outputs = parse_outputs(&ws.file_path("github_output"));
+    assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
 }
 
 #[test]

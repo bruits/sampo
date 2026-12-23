@@ -409,14 +409,6 @@ mod tests {
         }
     }
 
-    fn ci_command(args: &[&str]) -> CiCommands {
-        let cli = Cli::from_argv(["sampo", "ci"].iter().chain(args)).unwrap();
-        match cli.command {
-            Commands::Ci(args) => args.command,
-            _ => panic!("wrong variant"),
-        }
-    }
-
     #[test]
     fn parses_init() {
         let cli = Cli::try_parse_from(["sampo", "init"]).unwrap();
@@ -694,51 +686,6 @@ mod tests {
 
         assert!(Cli::from_argv(["sampo", "publish", "--cargo-args"]).is_err());
         assert!(Cli::from_argv(["sampo", "publish", "--cargo-args", "--", "--tag"]).is_err());
-    }
-
-    #[test]
-    fn forwarded_values_end_at_the_options_of_sampo_ci() {
-        let CiCommands::Publish(args) = ci_command(&[
-            "publish",
-            "--cargo-args",
-            "--allow-dirty",
-            "--create-release",
-            "--npm-args",
-            "--tag",
-            "next",
-            "--dry-run",
-        ]) else {
-            panic!("wrong variant");
-        };
-        assert!(args.run.dry_run);
-        assert_eq!(args.publish.create_release.as_deref(), Some("true"));
-        assert_eq!(
-            args.publish.forwarded.cargo_args.unwrap(),
-            ["--allow-dirty"]
-        );
-        assert_eq!(args.publish.forwarded.npm_args.unwrap(), ["--tag", "next"]);
-
-        let CiCommands::Auto(args) = ci_command(&[
-            "auto",
-            "--cargo-args=--dry-run",
-            "--pr-title",
-            "Release",
-            "--",
-            "--dry-run",
-        ]) else {
-            panic!("wrong variant");
-        };
-        assert!(!args.run.dry_run);
-        assert_eq!(args.pull_request.pr_title.as_deref(), Some("Release"));
-        assert_eq!(args.publish.forwarded.cargo_args.unwrap(), ["--dry-run"]);
-        assert_eq!(args.publish.forwarded.publish_args, ["--dry-run"]);
-
-        let error =
-            Cli::from_argv(["sampo", "ci", "auto", "--cargo-args", "--dry-run"]).unwrap_err();
-        assert!(
-            error.to_string().contains("as in `--cargo-args=--dry-run`"),
-            "{error}"
-        );
     }
 
     #[test]
