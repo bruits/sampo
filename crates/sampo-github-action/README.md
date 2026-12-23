@@ -143,7 +143,7 @@ jobs:
 
 Forgejo's runner always gives the action the job's token, in place of any `GITHUB_TOKEN` set in `env`. To use another token, for instance to open the release PR of a private repository or read its release assets, pass it as `github-token`.
 
-The inputs named after GitHub, such as `create-github-release` and `github-token`, apply to the instance. Two inputs need GitHub: `open-discussion` is ignored with a warning, and `commit-via-api` stops the run before it changes anything.
+The inputs named after GitHub, such as `create-github-release` and `github-token`, apply to the instance. Two inputs need GitHub: `open-discussion` is ignored with a warning, and `commit-via-api` stops the run before it changes anything. Commits keep the Git identity set in the job, or carry the name `Sampo` when there is none.
 
 ### Using outputs to conditionally run steps
 
