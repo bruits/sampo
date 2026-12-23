@@ -253,14 +253,14 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 | Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
 
 > [!NOTE]
-> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own.
+> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot do this for another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
 >
 > Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
 
 ### `[github]` section
 
 > [!WARNING]
-> This section is deprecated and will stop working in Sampo 1.0. When it is used, Sampo prints the `[forge]` lines to write instead, or tells you to remove it when Sampo finds the same repository without it. Setting both sections is an error.
+> This section is deprecated and will stop working in Sampo 1.0. When it is used, Sampo prints what to write instead.
 
 `repository`: The GitHub repository slug in the format "owner/repo".
 
@@ -316,7 +316,7 @@ Sampo detects packages within the same monorepo (even one mixing ecosystems) tha
 
 `linked`: An array of package groups (default: `[]`) whose packages released together share the highest bump level among them. Each group is an array of packages and can mix ecosystems. Unlike in `fixed`, a package of the group that is not released stays unchanged. For example: if `linked = [["cargo/a", "cargo/b"]]` where `cargo/a` depends on `cargo/b`, when `cargo/b` gets a major bump, the dependency cascade patches `cargo/a`, which the group then raises to a major bump. If only `cargo/a` gets a minor bump, `cargo/b` stays unchanged.
 
-`mirrored`: An array of groups (default: `[]`). Each group lists a parent package, then its mirrors. A mirror always carries the parent's exact version, like the per-platform npm packages of a binary. For example: with `mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]`, both npm packages are released whenever `cargo/my-cli` is, with its version, and their changelogs repeat its section. Mirrors do not appear in the `sampo add` and `sampo pre` prompts or in the release PR. They get tags but no GitHub release. `sampo release` refuses a changeset that names a mirror. `sampo add`, `sampo pre`, `sampo release`, and `sampo publish` refuse a group where a mirror's version differs from its parent's, a mirror has two parents or mirrors of its own, no mirror is listed, or a member is ignored.
+`mirrored`: An array of groups (default: `[]`). Each group lists a parent package, then its mirrors. A mirror always carries the parent's exact version, like the per-platform npm packages of a binary. For example: with `mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]`, both npm packages are released whenever `cargo/my-cli` is, with its version, and their changelogs repeat its section. Mirrors do not appear in the `sampo add` and `sampo pre` prompts or in the release PR. They get tags but no release. `sampo release` refuses a changeset that names a mirror. `sampo add`, `sampo pre`, `sampo release`, and `sampo publish` refuse a group where a mirror's version differs from its parent's, a mirror has two parents or mirrors of its own, no mirror is listed, or a member is ignored.
 
 A package, including a mirror's parent, can belong to several `fixed` and `linked` groups. Overlapping `fixed` groups merge into one. `linked` groups stay separate, but a member two of them share ties their levels when it is released. A group shares bump levels only among its own members, so a package bumped only through a dependency outside the group gets a patch.
 
