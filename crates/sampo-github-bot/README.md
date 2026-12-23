@@ -41,8 +41,6 @@ Sampo does not host an instance of the bot for codeberg.org or gitlab.com yet, s
    - On Forgejo and Gitea, choose the `application/json` content type and the pull request events, synchronisation included.
    - On GitLab, put the secret in "Secret token" and choose "Merge request events".
 
-   The bot answers as soon as it accepts a webhook, and logs the result of the check.
-
 > [!NOTE]
 > By default, Forgejo, Gitea, and GitLab send no webhook to a private address. If the bot runs on the same network as your instance, an administrator has to allow it. On Forgejo and Gitea, that is `ALLOWED_HOST_LIST` in the `[webhook]` section, which recent versions of Gitea move to `[security]`. On GitLab, it is in the outbound requests settings.
 
