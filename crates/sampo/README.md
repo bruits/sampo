@@ -169,9 +169,9 @@ steps:
       - sampo ci auto --create-release
 ```
 
-On a self-hosted instance, also name it in the [`[forge]` section](#forge-section). On GitLab, use the [job template](#gitlab-ci).
+Run it on pushes to a release branch only, with the whole history and its tags. On a self-hosted instance, also name it in the [`[forge]` section](#forge-section). On GitLab, use the [job template](#gitlab-ci).
 
-In GitHub Actions, GitLab CI, Forgejo Actions, and Gitea Actions, `sampo ci` writes to the repository the job runs on. There, `[forge]` and the [deprecated settings](#github-section) it replaces choose where changelogs link, and never where the run writes. In any other CI, `sampo ci` writes to the repository they name, or to the one of the `origin` remote. The `[distribute]` channels get the releases of that same repository, while a Homebrew tap written as `owner/repo` stays on the forge where changelogs link.
+In GitHub Actions, GitLab CI, Forgejo Actions, and Gitea Actions, `sampo ci` always writes to the repository the job runs on, and `[forge]` only chooses where changelogs link. In any other CI, it writes to the repository `[forge]` names, or to the one of the `origin` remote.
 
 The token of the forge comes from the same [variable](#forge-section) as for the other commands, but it must be able to push branches and tags, open pull requests, and create releases:
 
@@ -181,13 +181,11 @@ The token of the forge comes from the same [variable](#forge-section) as for the
 | GitLab           | An access token with the `api` and `write_repository` scopes, as `GITLAB_TOKEN`             |
 | Forgejo or Gitea | An access token with the `write:repository` scope, or the token of the job in Actions       |
 
-In Forgejo Actions, the token of the job cannot open a pull request on a private repository. There, set an access token as `FORGEJO_TOKEN` in the `env` of the step, because the runner overwrites one set on the workflow or the job.
+Git pushes with the credentials the checkout left, or with the token when there are none. Commits keep the Git identity of the job. Without one, their author is `github-actions[bot]` on GitHub, and `Sampo` elsewhere.
 
-Git uses the credentials the checkout left first, and the token when there are none. In GitLab CI, `GITLAB_TOKEN` replaces the job token of the checkout, which cannot push by default. An `origin` remote over SSH keeps its own key.
+Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git. Set `SAMPO_RELEASE_BRANCH` if your CI checks out a detached commit and sets none of them.
 
-Except for [`sampo ci check`](#checking-pull-requests), run it on pushes to a release branch only. Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git. Set `SAMPO_RELEASE_BRANCH` if your CI checks out a detached commit and sets none of them. `sampo ci` stops on a shallow clone, except to distribute, so fetch the whole history with its tags. Its release PRs leave out files that were already untracked before it ran.
-
-`--output <file>` appends two `key=value` lines to a file, for the steps that follow: `released` is `true` when a release PR was prepared or `sampo ci release` ran, and `published` when a tag or a release was published. Without it, they go to the file `GITHUB_OUTPUT` names, if any. `sampo ci distribute` and `sampo ci check` write neither.
+`--output <file>` appends two `key=value` lines to a file, for the steps that follow: `released` is `true` when a release PR was prepared or `sampo ci release` ran, and `published` when a tag or a release was published. Without it, they go to the file `GITHUB_OUTPUT` names, if any.
 
 #### GitLab CI
 
@@ -200,8 +198,6 @@ include:
       image: rust:1 # Any image with git, your publishing tools, and npm or Cargo
 ```
 
-On a self-hosted instance, only the commands you run outside its CI need a [`[forge]` section](#forge-section).
-
 Then add these variables under **Settings > CI/CD > Variables**, masked and protected:
 
 - `GITLAB_TOKEN`: A project or group access token with the Developer role and the `api` and `write_repository` scopes. Where your plan has none, use the personal access token of an account with that role. GitLab tokens expire, so plan to renew it.
@@ -209,7 +205,7 @@ Then add these variables under **Settings > CI/CD > Variables**, masked and prot
 
 GitLab gives protected variables only to pipelines on protected branches and tags, so protect every branch you release from. The default branch is protected unless you changed it.
 
-The `sampo` job runs `sampo ci auto` in every pipeline of the default branch, scheduled and manual ones included. It opens or updates the release merge request, then publishes once that is merged. The branches and tags it pushes start pipelines too, but the job takes no part in them.
+The `sampo` job runs `sampo ci auto` in every pipeline of the default branch. On a self-hosted instance, only the commands you run outside its CI need a [`[forge]` section](#forge-section).
 
 | Input            | Default  | Description                                                                                          |
 | ---------------- | -------- | ---------------------------------------------------------------------------------------------------- |
@@ -222,9 +218,9 @@ The `sampo` job runs `sampo ci auto` in every pipeline of the default branch, sc
 | `image`          | `rust:1` | Image of the jobs                                                                                    |
 | `version`        | Latest   | Version of Sampo to install. For reproducible pipelines, set it (e.g. `0.29.0`), and put a release tag (e.g. `cargo-sampo-v0.29.0`) in place of `main` in the URL |
 
-When the image has npm, the job installs Sampo from there, which takes Node.js 22 or later and glibc 2.39 or later, as in `node:24-trixie`. The plain `node:24`, on Debian 12, and Alpine images do not have it. Otherwise, it compiles Sampo with Cargo every time. An image that already has `sampo` skips the install. To change anything else, such as `tags`, `before_script`, or `rules` to release from other branches, add a `sampo` job with these keys to your `.gitlab-ci.yml`. The jobs of later stages get the outputs of `sampo ci` as the variables `released` and `published`.
+When the image has npm, the job installs Sampo from there, which takes Node.js 22 or later and glibc 2.39 or later, as in `node:24-trixie`. The plain `node:24` and Alpine images do not have it. Otherwise, it compiles Sampo with Cargo every time. An image that already has `sampo` skips the install.
 
-GitLab releases hold links, so Sampo stores the files of `release-assets` in the generic package registry of the project and links them from the release. `sampo distribute` reads their sha256 there.
+To change anything else, such as `tags`, `before_script`, or `rules` to release from other branches, add a `sampo` job with these keys to your `.gitlab-ci.yml`. The jobs of later stages get the outputs of `sampo ci` as the variables `released` and `published`. Sampo stores the files of `release-assets` in the generic package registry of the project, and links them from the release.
 
 > [!IMPORTANT]
 > If your project protects tags, allow the account of `GITLAB_TOKEN` to create them. Otherwise the job only fails at the tag, after your packages are published. Fix the setting and retry that job. For the first release of a package, or one on a private registry, push the tag yourself before you retry. If your project protects `release/*`, `pre-release/*`, or `stabilize/*` branches, allow that account to force push there.
@@ -244,11 +240,11 @@ GitLab releases hold links, so Sampo stores the files of `release-assets` in the
 > - Artifacts inside a crate's directory, which is the whole project when it has a single crate at its root. Otherwise `cargo publish` refuses the crate.
 > - A package manager's cache inside the project, such as `CARGO_HOME`. Otherwise the merge request commits what the release downloads into it.
 
-Without `GITLAB_TOKEN`, Sampo falls back to the job's own `CI_JOB_TOKEN`, which can create releases but never open a merge request. From GitLab 18.4, it can publish with `command: publish` if you allow Git push requests in the job token permissions of the project. Sampo checks that before it publishes anything. It cannot read the details of a private project, which Homebrew and the AUR show: to [distribute](#distribute-section) there, set `GITLAB_TOKEN`, or `description`, `homepage`, and `license` on the channel.
+Without `GITLAB_TOKEN`, Sampo falls back to the job's own `CI_JOB_TOKEN`, which can create releases but never open a merge request. From GitLab 18.4, it can publish with `command: publish` if you allow Git push requests in the job token permissions of the project.
 
 #### Checking pull requests
 
-`sampo ci check` looks for new changesets in a pull request, or a merge request on GitLab. It shows what they would release in the log of the job, and in one comment that it keeps up to date. With `--require`, it fails when there is no changeset. A changeset with an invalid front matter, bump, or tag, or without a message, always fails. The check does not look for the packages, so it accepts a changeset for one that does not exist, which stops the next release. Release PRs pass, unless they come from a fork. In a CI other than those of GitHub, GitLab, Forgejo, and Gitea, Sampo needs a token to tell a fork.
+`sampo ci check` looks for new changesets in a pull request, or a merge request on GitLab. It shows what they would release in the log of the job, and in one comment that it keeps up to date. A malformed changeset fails the job, and so does a pull request without one with `--require`. Release PRs pass, unless they come from a fork. The check does not look for the packages, so it accepts a changeset for one that does not exist, which stops the next release.
 
 In GitHub Actions, use [Sampo GitHub Action](../sampo-github-action):
 
@@ -284,14 +280,7 @@ On Gitea, the token of the job cannot read a fork's pull request to a private re
 > [!WARNING]
 > `pull_request_target` gives the job a token that can comment on pull requests from forks. It is safe in this workflow because the job checks out your own branch, and Sampo only reads the changesets of the pull request as text. Never check out, build, or run the code of a pull request in a job with this trigger.
 
-In GitLab CI, set the `check` input of the [job template](#gitlab-ci) to `inform`, or to `require` to fail without a changeset. It adds a `sampo-check` job to merge request pipelines:
-
-```yaml
-include:
-  - remote: https://raw.githubusercontent.com/bruits/sampo/main/ci/gitlab/sampo.yml
-    inputs:
-      check: require
-```
+In GitLab CI, set the `check` input of the [job template](#gitlab-ci) to `inform`, or to `require` to fail without a changeset. It adds a `sampo-check` job to merge request pipelines.
 
 > [!WARNING]
 > GitLab only looks at the merge request pipeline to decide whether a merge request can be merged. Jobs without `rules` do not run in it by default, so a merge request whose tests fail could be merged. If you have such jobs, add this to `.gitlab-ci.yml`, with any other key you already have under `workflow`:
@@ -307,9 +296,9 @@ include:
 >     - if: $CI_COMMIT_BRANCH
 > ```
 
-GitLab keeps a protected `GITLAB_TOKEN` from most merge requests, and the job's own token cannot comment. Without another token, the job shows its result in the log and in its status only. To also get the comment, create a second access token with the Reporter role and the `api` scope, and add it as `SAMPO_COMMENT_TOKEN`, masked but not protected. Anyone who can push a branch to the project can read that token, so keep `GITLAB_TOKEN` protected. A pipeline that runs in a fork gets neither. One that a maintainer starts in your project for a fork's merge request does get `SAMPO_COMMENT_TOKEN`, so read the changes first.
+GitLab keeps a protected `GITLAB_TOKEN` from most merge requests, and the job's own token cannot comment, so the job only shows its result in the log and in its status. To also get the comment, create a second access token with the Reporter role and the `api` scope, and add it as `SAMPO_COMMENT_TOKEN`, masked but not protected. Anyone who can push a branch to the project can read that token, so keep `GITLAB_TOKEN` protected. A pipeline that runs in a fork gets neither. One that a maintainer starts in your project for a fork's merge request does get `SAMPO_COMMENT_TOKEN`, so read the changes first.
 
-Any other CI can run `sampo ci check` too. Woodpecker names the pull request itself. Elsewhere, pass its number with `--pr` (or `--mr`), which needs a token. Without a number, or without a token in the pipeline of the pull request, Sampo compares the commit with the target branch in git and leaves no comment, so fetch the history of both. An access token needs the `read:repository`, `write:issue`, and `read:user` scopes on Forgejo and Gitea.
+Any other CI can run `sampo ci check` too. Woodpecker names the pull request itself. Elsewhere, pass its number with `--pr` (or `--mr`), which needs a token. Without a number, or without a token in the pipeline of the pull request, Sampo compares the commit with the target branch in git and leaves no comment, so fetch the history of both. It also needs a token there to tell a fork. An access token needs the `read:repository`, `write:issue`, and `read:user` scopes on Forgejo and Gitea.
 
 #### Pre-release versions
 
@@ -415,9 +404,7 @@ url = "https://gitlab.example.com"
 
 `url`: The web address of the instance, with its path if it has one (e.g. `https://example.com/gitlab`). If not set, Sampo takes it from the CI or the `origin` remote.
 
-`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`.
-
-If the `origin` remote is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`, set both `url` and `repository`, even when the instance is `https://github.com`.
+`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`. Set `repository` with `url` when `origin` is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`.
 
 To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one. [`sampo ci`](#any-ci) also writes with it.
 
@@ -429,9 +416,7 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 | Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
 
 > [!NOTE]
-> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot authenticate to another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
->
-> The token Forgejo gives to a job cannot download the release assets of a private repository. There, give `sampo distribute` an access token that can read the repository, as `FORGEJO_TOKEN` in the `env` of its step, or as the action's `github-token` input.
+> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own.
 >
 > Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
 
