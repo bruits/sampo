@@ -12,7 +12,7 @@ Install the [GitHub App](https://github.com/apps/sampo-s-bot) on your repository
 
 The bot keeps one comment on each pull request or merge request, forks included. The comment says what its changesets would release, or how to add one. If the bot's account can write to the repository, it also approves the ones that have a changeset, and takes its approval back when the changeset goes away. Its approval counts as a review where a branch requires one, so give it read access only if a person has to review. Release PRs get no comment.
 
-Sampo does not host an instance of the bot for codeberg.org or gitlab.com yet, so you run your own. If you would rather not run a service, [`sampo ci check`](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#checking-pull-requests) leaves the same comment from your CI. Use the bot to comment on merge requests from GitLab forks, or to serve many repositories without a workflow in each. A repository that has both gets a comment from each. The bot does not read the configuration of the repository: with [custom tags](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#changesets-section), or a `.sampo` directory that is not at the root, use `sampo ci check`.
+Sampo does not host an instance of the bot for codeberg.org or gitlab.com yet, so you run your own. If you would rather not run a service, [`sampo ci check`](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#checking-pull-requests) leaves the same comment from your CI. Use the bot to comment on merge requests from GitLab forks, or to serve many repositories without a workflow in each. The bot does not read the configuration of the repository: with [custom tags](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#changesets-section), or a `.sampo` directory that is not at the root, use `sampo ci check`.
 
 1. Create an account for the bot, and an access token for it.
 
@@ -21,7 +21,7 @@ Sampo does not host an instance of the bot for codeberg.org or gitlab.com yet, s
    | Forgejo, Gitea | `read:repository`, `write:issue`, `read:user` | Read access | Write access, and the `write:repository` scope |
    | GitLab | `api` | Reporter role | Developer role |
 
-   On a public repository, the account needs no role to comment. On Forgejo and Gitea, if the account can write but its token lacks the `write:repository` scope, the bot still comments, and logs an error each time it tries to approve. On GitLab, a project access token comes with an account of its own.
+   On a public repository, the account needs no role to comment. On GitLab, a project access token comes with an account of its own.
 
 2. Install the bot with `cargo install sampo-github-bot`, and run `sampo-github-bot` with the variables of each forge it serves. It listens on port 3000, or on `PORT`. Put it behind HTTPS.
 
