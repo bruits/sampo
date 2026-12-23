@@ -146,8 +146,7 @@ const PRIVATE_GEMSPEC: &str = "Gem::Specification.new do |spec|\n  spec.name = \
      spec.version = \"1.0.0\"\n  \
      spec.metadata[\"allowed_push_host\"] = \"https://gems.example.com\"\nend\n";
 
-/// Commit a gem for a private gem server, next to what `root` holds, with a `gem` stub that logs
-/// its arguments.
+/// Commits a private gem and a `gem` stub, along with the files already in `root`.
 pub fn private_gem(root: &Path) -> std::sync::MutexGuard<'static, ()> {
     let bin = root.join("fake-bin");
     fs::create_dir_all(&bin).unwrap();
@@ -168,7 +167,6 @@ pub fn private_gem(root: &Path) -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
-/// How many times the `gem` stub of [`private_gem`] was asked to push.
 pub fn pushes(root: &Path) -> usize {
     fs::read_to_string(root.join("argv.log"))
         .unwrap_or_default()

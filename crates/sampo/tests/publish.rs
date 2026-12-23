@@ -1,4 +1,3 @@
-//! `sampo publish` against stubbed package managers.
 #![cfg(unix)]
 
 #[path = "../../sampo-core/tests/common/mod.rs"]

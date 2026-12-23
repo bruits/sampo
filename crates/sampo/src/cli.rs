@@ -14,10 +14,8 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Parses `argv` with the values of `--<ecosystem>-args` ending at Sampo's next option.
-    ///
-    /// Use it instead of `parse` and `try_parse_from`, where `--cargo-args --allow-dirty --dry-run`
-    /// gives `--dry-run` to Cargo and publishes everything else for real.
+    /// Use instead of `parse` and `try_parse_from`, where `--cargo-args` also takes Sampo's own
+    /// options, `--dry-run` included.
     pub fn from_argv<T: Into<OsString>>(
         argv: impl IntoIterator<Item = T>,
     ) -> Result<Self, clap::Error> {
@@ -25,8 +23,7 @@ impl Cli {
     }
 }
 
-/// Rewrites `--cargo-args a b` to `--cargo-args=a --cargo-args=b`, up to the next option of the
-/// command or `--`. Clap lets an option that accepts hyphens take those too, unless its value is
+/// Clap lets an option that accepts hyphens take the command's own options, unless its value is
 /// attached.
 fn attach_forwarded_args(
     argv: impl Iterator<Item = OsString>,
@@ -73,7 +70,6 @@ fn attach_forwarded_args(
     Ok(attached)
 }
 
-/// The option of `command` that `token` names, as `--long`, `--long=value`, or `-s`.
 fn own_option<'a>(command: &'a Command, token: &OsStr) -> Option<&'a Arg> {
     let token = token.to_str()?;
     let name = token.split_once('=').map_or(token, |(name, _)| name);
