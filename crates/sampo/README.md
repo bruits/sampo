@@ -415,9 +415,7 @@ url = "https://gitlab.example.com"
 
 `url`: The web address of the instance, with its path if it has one (e.g. `https://example.com/gitlab`). If not set, Sampo takes it from the CI or the `origin` remote.
 
-`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`.
-
-If the `origin` remote is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`, set both `url` and `repository`, even when the instance is `https://github.com`.
+`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`. Set `repository` with `url` when `origin` is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`.
 
 To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one. [`sampo ci`](#any-ci) also writes with it.
 
@@ -429,11 +427,9 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 | Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
 
 > [!NOTE]
-> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot authenticate to another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
+> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own.
 >
-> The token Forgejo gives to a job cannot download the release assets of a private repository. There, give `sampo distribute` an access token that can read the repository, as `FORGEJO_TOKEN` in the `env` of its step, or as the action's `github-token` input.
->
-> Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
+> On a private repository, two job tokens fall short. Forgejo's cannot download release assets, so give `sampo distribute` an access token as `FORGEJO_TOKEN` in the `env` of its step, or as the action's `github-token` input. Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up commit authors, so set `GITLAB_TOKEN` to credit accounts.
 
 ### `[github]` section
 
