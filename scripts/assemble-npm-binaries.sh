@@ -41,7 +41,7 @@ done
 for entry in "${mappings[@]}"; do
   IFS=":" read -r target dir <<<"$entry"
   pkg_dir="$repo_root/packages/$dir"
-  binary_path="$(node -p "require('$pkg_dir/package.json').bin.sampo")"
+  binary_path="$(node -p "require('$pkg_dir/package.json').files[0]")"
   archive="${artifacts_dir}/sampo-${target}.tar.gz"
 
   if [ ! -f "$archive" ]; then
