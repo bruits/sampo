@@ -14,7 +14,7 @@ use sampo_core::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use stand_in::{Request, StandIn, not_found, ok};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
@@ -1306,6 +1306,9 @@ fn a_file_that_is_too_long_is_not_downloaded_in_full() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        // The client gives up on an answer that comes before its request.
+        let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+        while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
         let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n{\"content\":\"";
         stream.write_all(head.as_bytes()).unwrap();
         let _ = stream.write_all(&[b'a'; 200_000]);
