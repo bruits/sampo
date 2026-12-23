@@ -1,6 +1,9 @@
 use clap::builder::NonEmptyStringValueParser;
-use clap::{Args, Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{Arg, Args, Command, CommandFactory, Parser, Subcommand};
 use sampo_core::{Bump, PublishExtraArgs};
+use std::ffi::{OsStr, OsString};
+use std::iter;
 use std::path::PathBuf;
 
 /// Sampo CLI – automate changelogs, versioning, and publishing
@@ -10,6 +13,86 @@ pub struct Cli {
     /// Command to run
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl Cli {
+    /// Use instead of `parse` and `try_parse_from`, where `--cargo-args` also takes Sampo's own
+    /// options, `--dry-run` included.
+    pub fn from_argv<T: Into<OsString>>(
+        argv: impl IntoIterator<Item = T>,
+    ) -> Result<Self, clap::Error> {
+        Self::try_parse_from(attach_forwarded_args(argv.into_iter().map(Into::into))?)
+    }
+}
+
+/// Clap lets an option that accepts hyphens take the command's own options, unless its value is
+/// attached.
+fn attach_forwarded_args(
+    argv: impl Iterator<Item = OsString>,
+) -> Result<Vec<OsString>, clap::Error> {
+    let mut root = Cli::command();
+    root.build();
+    let mut command = &root;
+    let mut argv = argv.peekable();
+    let mut attached = Vec::new();
+
+    while let Some(token) = argv.next() {
+        if token == "--" {
+            attached.push(token);
+            attached.extend(argv);
+            break;
+        }
+        let forwards = own_option(command, &token).is_some_and(Arg::is_allow_hyphen_values_set)
+            && !token.as_encoded_bytes().contains(&b'=');
+        if !forwards {
+            command = command.find_subcommand(&token).unwrap_or(command);
+            attached.push(token);
+            continue;
+        }
+
+        let values: Vec<OsString> = iter::from_fn(|| {
+            argv.next_if(|next| next != "--" && own_option(command, next).is_none())
+        })
+        .collect();
+        match argv.peek() {
+            Some(next) if values.is_empty() => {
+                return Err(missing_value(command, &token, next));
+            }
+            // Clap reports the missing value.
+            None if values.is_empty() => attached.push(token),
+            _ => attached.extend(values.into_iter().map(|value| {
+                let mut option = token.clone();
+                option.push("=");
+                option.push(value);
+                option
+            })),
+        }
+    }
+
+    Ok(attached)
+}
+
+fn own_option<'a>(command: &'a Command, token: &OsStr) -> Option<&'a Arg> {
+    let token = token.to_str()?;
+    let name = token.split_once('=').map_or(token, |(name, _)| name);
+    command.get_arguments().find(|arg| {
+        arg.get_long()
+            .is_some_and(|long| name.strip_prefix("--") == Some(long))
+            || arg
+                .get_short()
+                .is_some_and(|short| token == format!("-{short}"))
+    })
+}
+
+fn missing_value(command: &Command, option: &OsStr, next: &OsStr) -> clap::Error {
+    let (option, next) = (option.display(), next.display());
+    command.clone().error(
+        ErrorKind::InvalidValue,
+        format!(
+            "`{option}` needs a value before `{next}`. To forward an option that Sampo also has, \
+             attach it with `=`, as in `{option}=--dry-run`"
+        ),
+    )
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,7 +144,7 @@ pub struct AddArgs {
 
 #[derive(Debug, Args, Default)]
 #[command(after_long_help = "\
-Examples:\n  sampo publish --dry-run -- --access restricted\n  sampo publish --cargo-args=--allow-dirty -- --tag beta\n\nBehavior:\n  - Skips packages whose current version already exists on their registry, or is tagged when Sampo cannot query that registry.\n  - Creates git tags after publishing (<name>-v<version>, or v<version> with git.short_tags).\n  - Also tags packages that are not publishable, unless git.tag_unpublished leaves them out.\n\nAll arguments after `--` are forwarded to ALL underlying publish commands (separator required).\nUse --cargo-args, --npm-args, --hex-args, --pypi-args, --packagist-args, --maven-args, or --rubygems-args to forward\narguments to a specific ecosystem only.")]
+Examples:\n  sampo publish --dry-run -- --access restricted\n  sampo publish --cargo-args=--allow-dirty -- --tag beta\n\nBehavior:\n  - Skips packages whose current version already exists on their registry, or is tagged when Sampo cannot query that registry.\n  - Creates git tags after publishing (<name>-v<version>, or v<version> with git.short_tags).\n  - Also tags packages that are not publishable, unless git.tag_unpublished leaves them out.\n\nAll arguments after `--` are forwarded to ALL underlying publish commands (separator required).\nUse --cargo-args, --npm-args, --hex-args, --pypi-args, --packagist-args, --maven-args, or --rubygems-args to forward\narguments to a specific ecosystem only, up to the next option of Sampo or `--`. To forward an option that Sampo\nalso has, attach it with `=`, and quote several arguments: --cargo-args=\"--dry-run --locked\" simulates the Cargo\npackages and publishes the others.")]
 pub struct PublishArgs {
     /// Dry-run: simulate publish without pushing artifacts
     #[arg(long)]
@@ -318,6 +401,22 @@ pub struct UpdateArgs {
 mod tests {
     use super::*;
 
+    fn publish_args(args: &[&str]) -> PublishArgs {
+        let cli = Cli::from_argv(["sampo", "publish"].iter().chain(args)).unwrap();
+        match cli.command {
+            Commands::Publish(args) => args,
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    fn ci_command(args: &[&str]) -> CiCommands {
+        let cli = Cli::from_argv(["sampo", "ci"].iter().chain(args)).unwrap();
+        match cli.command {
+            Commands::Ci(args) => args.command,
+            _ => panic!("wrong variant"),
+        }
+    }
+
     #[test]
     fn parses_init() {
         let cli = Cli::try_parse_from(["sampo", "init"]).unwrap();
@@ -535,23 +634,111 @@ mod tests {
 
     #[test]
     fn parses_publish_cargo_args_with_hyphen_values() {
-        let cli = Cli::try_parse_from([
-            "sampo",
+        let args = publish_args(&["--cargo-args", "--allow-dirty", "--jobs", "2"]);
+        assert_eq!(
+            args.forwarded.cargo_args.unwrap(),
+            ["--allow-dirty", "--jobs", "2"]
+        );
+    }
+
+    #[test]
+    fn forwarded_values_end_at_the_next_option_of_sampo() {
+        let args = publish_args(&[
+            "--cargo-args",
+            "--allow-dirty",
+            "--npm-args",
+            "--access restricted",
+            "--tag",
+            "next",
+            "--pypi-args=--skip-existing",
+            "--dry-run",
+        ]);
+        assert!(args.dry_run);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--allow-dirty"]);
+        assert_eq!(
+            args.forwarded.npm_args.unwrap(),
+            ["--access", "restricted", "--tag", "next"]
+        );
+        assert_eq!(args.forwarded.pypi_args.unwrap(), ["--skip-existing"]);
+
+        for help in ["-h", "--help"] {
+            let error =
+                Cli::from_argv(["sampo", "publish", "--cargo-args", "--locked", help]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+        }
+    }
+
+    #[test]
+    fn forwarded_values_end_at_the_separator() {
+        let args = publish_args(&["--cargo-args", "--allow-dirty", "--", "--tag", "--dry-run"]);
+        assert!(!args.dry_run);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--allow-dirty"]);
+        assert_eq!(args.forwarded.publish_args, ["--tag", "--dry-run"]);
+    }
+
+    #[test]
+    fn an_attached_value_is_forwarded_even_when_sampo_has_the_option() {
+        let args = publish_args(&["--cargo-args=--dry-run", "--npm-args=--tag next"]);
+        assert!(!args.dry_run);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--dry-run"]);
+        assert_eq!(args.forwarded.npm_args.unwrap(), ["--tag", "next"]);
+    }
+
+    #[test]
+    fn an_ecosystem_option_without_a_value_is_refused() {
+        let error = Cli::from_argv(["sampo", "publish", "--cargo-args", "--dry-run"]).unwrap_err();
+        assert!(
+            error.to_string().contains("as in `--cargo-args=--dry-run`"),
+            "{error}"
+        );
+
+        assert!(Cli::from_argv(["sampo", "publish", "--cargo-args"]).is_err());
+        assert!(Cli::from_argv(["sampo", "publish", "--cargo-args", "--", "--tag"]).is_err());
+    }
+
+    #[test]
+    fn forwarded_values_end_at_the_options_of_sampo_ci() {
+        let CiCommands::Publish(args) = ci_command(&[
             "publish",
             "--cargo-args",
             "--allow-dirty",
-            "--no-verify",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Publish(args) => {
-                assert_eq!(
-                    args.forwarded.cargo_args,
-                    Some(vec!["--allow-dirty".to_string(), "--no-verify".to_string()])
-                );
-            }
-            _ => panic!("wrong variant"),
-        }
+            "--create-release",
+            "--npm-args",
+            "--tag",
+            "next",
+            "--dry-run",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(args.run.dry_run);
+        assert_eq!(args.publish.create_release.as_deref(), Some("true"));
+        assert_eq!(
+            args.publish.forwarded.cargo_args.unwrap(),
+            ["--allow-dirty"]
+        );
+        assert_eq!(args.publish.forwarded.npm_args.unwrap(), ["--tag", "next"]);
+
+        let CiCommands::Auto(args) = ci_command(&[
+            "auto",
+            "--cargo-args=--dry-run",
+            "--pr-title",
+            "Release",
+            "--",
+            "--dry-run",
+        ]) else {
+            panic!("wrong variant");
+        };
+        assert!(!args.run.dry_run);
+        assert_eq!(args.pull_request.pr_title.as_deref(), Some("Release"));
+        assert_eq!(args.publish.forwarded.cargo_args.unwrap(), ["--dry-run"]);
+        assert_eq!(args.publish.forwarded.publish_args, ["--dry-run"]);
+
+        let error =
+            Cli::from_argv(["sampo", "ci", "auto", "--cargo-args", "--dry-run"]).unwrap_err();
+        assert!(
+            error.to_string().contains("as in `--cargo-args=--dry-run`"),
+            "{error}"
+        );
     }
 
     #[test]
