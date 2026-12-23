@@ -418,7 +418,7 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 > [!NOTE]
 > The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own.
 >
-> On a private repository, two job tokens fall short. Forgejo's cannot download release assets, so give `sampo distribute` an access token as `FORGEJO_TOKEN` in the `env` of its step, or as the action's `github-token` input. Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up commit authors, so set `GITLAB_TOKEN` to credit accounts.
+> Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
 
 ### `[github]` section
 
