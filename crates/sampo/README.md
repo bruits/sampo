@@ -216,7 +216,7 @@ The `sampo` job runs `sampo ci auto` in every pipeline of the default branch.
 | `args`           | None     | Other options of `sampo ci`, such as `--pr-title "Next release"`                                     |
 | `stage`          | `deploy` | Stage of the jobs                                                                                    |
 | `image`          | `rust:1` | Image of the jobs                                                                                    |
-| `version`        | Latest   | Version of Sampo to install. For reproducible pipelines, set it (e.g. `0.29.0`), and put a release tag (e.g. `cargo-sampo-v0.29.0`) in place of `main` in the URL |
+| `version`        | Latest   | Version of Sampo to install. For reproducible pipelines, set it (e.g. `0.30.0`), and put a release tag (e.g. `cargo-sampo-v0.30.0`) in place of `main` in the URL |
 
 When the image has npm, the job installs Sampo from there, which takes Node.js 22 or later and glibc 2.28 or later, as in `node:24`. Alpine images do not have it. Otherwise, it compiles Sampo with Cargo every time. An image that already has `sampo` skips the install.
 

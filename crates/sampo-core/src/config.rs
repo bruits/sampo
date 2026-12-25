@@ -926,7 +926,7 @@ mod tests {
                 "[forge]\nurl = \"https://codeberg.org\"\n",
                 read(Some(ForgeKind::Forgejo), Some("https://codeberg.org"), None),
             ),
-            // `sampo init` left an empty `[github]` behind until 0.28.
+            // `sampo init` left an empty `[github]` behind until 0.29.
             (
                 "[github]\n[forge]\nkind = \"gitea\"\n",
                 read(Some(ForgeKind::Gitea), None, None),
