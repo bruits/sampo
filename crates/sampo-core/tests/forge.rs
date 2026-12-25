@@ -22,7 +22,7 @@ const KINDS: [ForgeKind; 4] = [
 ];
 
 /// The calls of `forge` that are not reads.
-fn writes(forge: &StandIn) -> Vec<String> {
+fn write_calls(forge: &StandIn) -> Vec<String> {
     let mut calls = forge.calls();
     calls.retain(|call| !call.starts_with("GET "));
     calls
@@ -831,7 +831,7 @@ fn a_refused_pull_request_is_an_error_that_updates_no_other() {
                 error.contains("failed to open the pull request") && error.contains(wording),
                 "{error}"
             );
-            assert_eq!(writes(&forge), ["POST /repos/owner/repo/pulls"]);
+            assert_eq!(write_calls(&forge), ["POST /repos/owner/repo/pulls"]);
         }
     }
 }
@@ -865,7 +865,7 @@ fn a_pull_request_opened_since_the_lookup_is_updated() {
         assert!(!change.created);
         assert_eq!(change.url, "https://example.com/pulls/2");
         assert_eq!(
-            writes(&forge),
+            write_calls(&forge),
             [
                 "POST /repos/owner/repo/pulls",
                 "PATCH /repos/owner/repo/pulls/2"
@@ -1620,50 +1620,63 @@ fn a_refused_release_is_reported_as_it_is() {
             .unwrap_err()
             .to_string();
         assert!(error.contains(wording), "{error}");
-        assert_eq!(writes(&forge), [CREATE]);
+        assert_eq!(write_calls(&forge), [CREATE]);
     }
 }
 
 #[test]
-fn a_release_created_since_the_lookup_is_completed() {
+fn a_release_published_since_the_lookup_is_completed() {
     for kind in REST {
-        let forge = StandIn::serve_writes({
-            let exists = Mutex::new(false);
-            move |url, request, _| match request {
-                BY_TAG if *exists.lock().unwrap() => ok(release_answer(
-                    kind,
-                    url,
-                    false,
-                    &[("a.tar.gz", "uploaded")],
-                )),
-                LATEST => ok("[]"),
-                CREATE => {
-                    *exists.lock().unwrap() = true;
-                    match kind {
-                        ForgeKind::GitHub => (
-                            "422 Unprocessable Entity",
-                            r#"{"errors":[{"code":"already_exists"}]}"#.into(),
-                        ),
-                        ForgeKind::Gitea => (
-                            "409 Conflict",
-                            r#"{"message":"Release is has no Tag"}"#.into(),
-                        ),
-                        _ => ("409 Conflict", r#"{"message":"Release has no Tag"}"#.into()),
+        for draft in [false, true] {
+            let forge = StandIn::serve_writes({
+                let exists = Mutex::new(false);
+                move |url, request, _| {
+                    let release = release_answer(kind, url, draft, &[("a.tar.gz", "uploaded")]);
+                    // GitHub alone never returns a draft by tag.
+                    let listed = draft && kind == ForgeKind::GitHub;
+                    let mut exists = exists.lock().unwrap();
+                    match request {
+                        BY_TAG if *exists && !listed => ok(release),
+                        LATEST if *exists && listed => ok(format!("[{release}]")),
+                        LATEST => ok("[]"),
+                        CREATE => {
+                            *exists = true;
+                            match kind {
+                                ForgeKind::GitHub => (
+                                    "422 Unprocessable Entity",
+                                    r#"{"errors":[{"code":"already_exists"}]}"#.into(),
+                                ),
+                                ForgeKind::Gitea => (
+                                    "409 Conflict",
+                                    r#"{"message":"Release is has no Tag"}"#.into(),
+                                ),
+                                _ => ("409 Conflict", r#"{"message":"Release has no Tag"}"#.into()),
+                            }
+                        }
+                        r if r == upload(kind, "b.tar.gz") => ("201 Created", "{}".into()),
+                        _ => not_found(),
                     }
                 }
-                r if r == upload(kind, "b.tar.gz") => ("201 Created", "{}".into()),
-                _ => not_found(),
-            }
-        });
-        let files = files(&["a.tar.gz", "b.tar.gz"]);
-        let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+            });
+            let files = files(&["a.tar.gz", "b.tar.gz"]);
+            let client = forge.client(kind, "owner/repo");
+            let outcome = client.ensure_release(&release_request(&files.assets));
 
-        assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
-        assert_eq!(outcome.added, ["b.tar.gz"]);
-        assert!(outcome.failed.is_empty());
-        let mut expected = lookup(kind);
-        expected.extend([CREATE.into(), BY_TAG.into(), upload(kind, "b.tar.gz")]);
-        assert_eq!(forge.calls(), expected, "{kind}");
+            if draft {
+                // The run that created it is still filling it.
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("failed to create the release"), "{error}");
+                assert_eq!(write_calls(&forge), [CREATE], "{kind}");
+                continue;
+            }
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
+            assert_eq!(outcome.added, ["b.tar.gz"]);
+            assert!(outcome.failed.is_empty());
+            let mut expected = lookup(kind);
+            expected.extend([CREATE.into(), BY_TAG.into(), upload(kind, "b.tar.gz")]);
+            assert_eq!(forge.calls(), expected, "{kind}");
+        }
     }
 }
 
