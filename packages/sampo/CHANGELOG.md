@@ -1,5 +1,15 @@
 # sampo
 
+## 0.29.0 — 2026-12-25
+
+### Minor changes
+
+- Bumped due to fixed dependency group policy
+
+### Patch changes
+
+- [8ef9927](https://github.com/bruits/sampo/commit/8ef9927f6809976bf9ebf795c488ac378580de54) Fixed `npm install sampo` and `npx sampo` installing no `sampo` command with npm 10, the version bundled with Node 22. — Thanks @goulvenclech!
+
 ## 0.23.0 ... 0.28.0 — 2026-12-21
 
 Version bump only, to follow other packages.
