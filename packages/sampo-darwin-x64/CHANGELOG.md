@@ -1,5 +1,15 @@
 # @bruits/sampo-darwin-x64
 
+## 0.29.0 — 2026-12-25
+
+### Minor changes
+
+- [9d7b007](https://github.com/bruits/sampo/commit/9d7b0071be439a64be1815a7f3c9a8812589a011) **⚠️ breaking change:** Fixed `sampo publish --cargo-args --allow-dirty --dry-run` publishing the packages of other ecosystems for real. The values of the `--<ecosystem>-args` options now end at Sampo's next option or at `--`, so `--cargo-args --dry-run` is refused. To simulate the packages of one ecosystem only, attach the option with `=`, as in `--cargo-args=--dry-run`. — Thanks @goulvenclech!
+
+### Patch changes
+
+- [a361222](https://github.com/bruits/sampo/commit/a361222a0de29627c6b77c14cc64e26c4ed2c8c1) Fixed Sampo failing to start on Debian 12, Ubuntu 22.04, and RHEL 9 when installed from npm or a GitHub release. The prebuilt Linux binaries now need glibc 2.28 or later, instead of 2.39. — Thanks @goulvenclech!
+
 ## 0.28.0 — 2026-12-21
 
 ### Minor changes

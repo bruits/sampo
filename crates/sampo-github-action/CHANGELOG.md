@@ -1,5 +1,12 @@
 # sampo-github-action
 
+## 0.25.1 — 2026-12-25
+
+### Patch changes
+
+- [a361222](https://github.com/bruits/sampo/commit/a361222a0de29627c6b77c14cc64e26c4ed2c8c1) Fixed Sampo failing to start on Debian 12, Ubuntu 22.04, and RHEL 9 when installed from npm or a GitHub release. The prebuilt Linux binaries now need glibc 2.28 or later, instead of 2.39. — Thanks @goulvenclech!
+- [30af7ca](https://github.com/bruits/sampo/commit/30af7ca950721d0ba24d733a839c7342602fe037) Fixed rerunning the GitHub Action's `publish` on Forgejo and Gitea when the release already has assets: it failed with `Failed to parse release response`, and now uploads only the missing assets. — Thanks @goulvenclech!
+
 ## 0.25.0 — 2026-12-21
 
 ### Minor changes
