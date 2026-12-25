@@ -4,7 +4,7 @@ author: "bruits"
 
 inputs:
   command:
-    description: "Operation: auto | release | publish | distribute"
+    description: "Operation: auto | release | publish | distribute | check"
     required: false
     default: "auto"
   dry-run:
@@ -77,6 +77,10 @@ inputs:
     description: "If true, commit release and stabilize PRs through the GitHub API with github-token, so GitHub signs them as that token's identity, such as GITHUB_TOKEN or a GitHub App. Not available on Forgejo or Gitea"
     required: false
     default: "false"
+  require-changeset:
+    description: "If true, check fails when a PR adds no changeset, except for the Release PR"
+    required: false
+    default: "false"
   use-local-build:
     description: "If true, build and use the local version instead of installing from crates.io"
     required: false
@@ -121,6 +125,7 @@ runs:
         INPUT_GITHUB_TOKEN: ${{ inputs['github-token'] }}
         INPUT_USE_LOCAL_BUILD: ${{ inputs['use-local-build'] }}
         INPUT_COMMIT_VIA_API: ${{ inputs['commit-via-api'] }}
+        INPUT_REQUIRE_CHANGESET: ${{ inputs['require-changeset'] }}
       run: |
         set -euo pipefail
 

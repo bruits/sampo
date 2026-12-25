@@ -2162,6 +2162,7 @@ dependencies = [
  "self_update",
  "semver",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "toml",
 ]
@@ -2199,10 +2200,9 @@ dependencies = [
 name = "sampo-github-action"
 version = "0.25.1"
 dependencies = [
- "glob",
  "rustc-hash",
  "sampo-core",
- "semver",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

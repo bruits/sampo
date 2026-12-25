@@ -2,6 +2,7 @@
 
 use super::run;
 use crate::errors::{Result, SampoError};
+use crate::git::{config_value, credential_helper};
 use semver::Version;
 use std::fs;
 use std::io::Write;
@@ -258,12 +259,7 @@ fn token_config(url: &str, variable: &str) -> Vec<(String, String)> {
     let helper = format!("credential.{origin}.helper");
     vec![
         (helper.clone(), String::new()),
-        (
-            helper,
-            format!(
-                "!f() {{ test \"$1\" = get && printf 'username=x-access-token\\npassword=%s\\n' \"${variable}\"; }}; f"
-            ),
-        ),
+        (helper, credential_helper("x-access-token", variable)),
         (format!("http.{url}.extraheader"), String::new()),
     ]
 }
@@ -294,14 +290,8 @@ pub(super) fn identity(workspace: &Path) -> Vec<String> {
     ["user.name", "user.email"]
         .into_iter()
         .filter_map(|key| {
-            let output = Command::new("git")
-                .current_dir(workspace)
-                .args(["config", "--get", key])
-                .output()
-                .ok()?;
-            let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            (output.status.success() && !value.is_empty())
-                .then(|| ["-c".to_string(), format!("{key}={value}")])
+            let value = config_value(workspace, key)?;
+            Some(["-c".to_string(), format!("{key}={value}")])
         })
         .flatten()
         .collect()

@@ -34,6 +34,7 @@ self_update = { version = "0.44", optional = true, default-features = false, fea
 ctrlc = "3.5.2"
 
 [dev-dependencies]
+serde_yaml = "0.9"
 tempfile = "3"
 
 [features]

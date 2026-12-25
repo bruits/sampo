@@ -164,6 +164,7 @@ pub(super) fn open_discussion(
         query,
         json!({ "owner": owner, "name": name }),
         ACTION,
+        discussion_hint,
     )?;
 
     let categories = data.repository.discussion_categories.nodes;
@@ -186,7 +187,39 @@ pub(super) fn open_discussion(
         "title": format!("Release {tag}"),
         "body": format!("{body}\n\n—\nSee release page: {}", forge.release_url(tag)),
     });
-    graphql::<Value>(client, mutation, variables, ACTION).map(drop)
+    graphql::<Value>(client, mutation, variables, ACTION, discussion_hint).map(drop)
+}
+
+fn discussion_hint(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::NOT_FOUND => {
+            "Discussions may be disabled in the repository's settings, or the token may lack `permissions: discussions: write`"
+        }
+        StatusCode::FORBIDDEN => "Grant `permissions: discussions: write` in the workflow",
+        _ => "",
+    }
+}
+
+/// The login of the account the token acts as, `github-actions[bot]` for a job's.
+pub(super) fn viewer(client: &ForgeClient) -> Result<String> {
+    #[derive(Deserialize)]
+    struct ViewerData {
+        viewer: Viewer,
+    }
+    #[derive(Deserialize)]
+    struct Viewer {
+        login: String,
+    }
+
+    let action = "read whose token this is";
+    let data: ViewerData = graphql(
+        client,
+        "query { viewer { login } }",
+        json!({}),
+        action,
+        |_| "",
+    )?;
+    Ok(data.viewer.login)
 }
 
 fn graphql<T: DeserializeOwned>(
@@ -194,17 +227,12 @@ fn graphql<T: DeserializeOwned>(
     query: &str,
     variables: Value,
     action: &str,
+    hint: fn(StatusCode) -> &'static str,
 ) -> Result<T> {
     let payload = json!({ "query": query, "variables": variables });
     let request = client.request(Method::POST, graphql_url(client)?, action)?;
     let response = client.answer(request.json(&payload), action)?;
-    let hint = match response.status() {
-        StatusCode::NOT_FOUND => {
-            "Discussions may be disabled in the repository's settings, or the token may lack `permissions: discussions: write`"
-        }
-        StatusCode::FORBIDDEN => "Grant `permissions: discussions: write` in the workflow",
-        _ => "",
-    };
+    let hint = hint(response.status());
     let answer: GraphQlAnswer = client
         .parsed(response, action)
         .map_err(|error| match error {

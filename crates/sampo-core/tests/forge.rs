@@ -2,14 +2,16 @@
 //! from GitHub's documentation, Forgejo 17.0.4 and Gitea 28.5.0 run locally, and gitlab.com's
 //! public API.
 
+#[path = "common/stand_in.rs"]
+mod stand_in;
+
 use sampo_core::{
-    Asset, Forge, ForgeClient, ForgeKind, ReleaseAsset, ReleaseOutcome, ReleaseRequest,
-    ReleaseState, Repository, Token, TreeEntry, TreeSource,
+    Asset, ChangeRequestDetails, CommentOutcome, Forge, ForgeClient, ForgeKind, ReleaseAsset,
+    ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, Token, TreeEntry, TreeSource,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use stand_in::{Request, StandIn, not_found, ok};
 use std::sync::{Arc, Mutex};
 
 const KINDS: [ForgeKind; 4] = [
@@ -19,148 +21,11 @@ const KINDS: [ForgeKind; 4] = [
     ForgeKind::Gitea,
 ];
 
-#[derive(Debug, Clone, PartialEq)]
-struct Request {
-    method: String,
-    /// `path?query`.
-    path: String,
-    /// The headers that carry a credential, as `name: value`.
-    credentials: Vec<String>,
-    accept: Vec<String>,
-    body: String,
-}
-
-impl Request {
-    fn json(&self) -> Value {
-        serde_json::from_str(&self.body).unwrap()
-    }
-}
-
-#[derive(Clone)]
-struct StandIn {
-    url: String,
-    requests: Arc<Mutex<Vec<Request>>>,
-}
-
-impl StandIn {
-    /// Serves `answer` on a local port. It is given the address of the stand-in and
-    /// `path?query`, and returns a status with a body, or with the address to redirect to.
-    fn serve(answer: impl Fn(&str, &str) -> (&'static str, String) + Send + 'static) -> Self {
-        Self::serve_writes(move |url, request, _| {
-            let path = request.strip_prefix("GET ").expect(request);
-            answer(url, path)
-        })
-    }
-
-    /// Like [`Self::serve`], for `answer` to take `METHOD path?query` and the body.
-    fn serve_writes(
-        answer: impl Fn(&str, &str, &str) -> (&'static str, String) + Send + 'static,
-    ) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stand_in = Self {
-            url: format!("http://{}", listener.local_addr().unwrap()),
-            requests: Arc::default(),
-        };
-        let served = stand_in.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(&stream);
-                let mut line = String::new();
-                let _ = reader.read_line(&mut line);
-                let mut words = line.split(' ').map(str::to_string);
-                let mut request = Request {
-                    method: words.next().unwrap_or_default(),
-                    path: words.next().unwrap_or_default(),
-                    credentials: Vec::new(),
-                    accept: Vec::new(),
-                    body: String::new(),
-                };
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
-                        break;
-                    }
-                    let (name, value) = header.split_once(':').unwrap();
-                    let (name, value) = (name.to_ascii_lowercase(), value.trim().to_string());
-                    if value.contains("secret") {
-                        request.credentials.push(format!("{name}: {value}"));
-                    } else if name == "accept" {
-                        request.accept.push(value);
-                    } else if name == "content-length" {
-                        length = value.parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                request.body = String::from_utf8(body).unwrap();
-                let called = format!("{} {}", request.method, request.path);
-                let (status, body) = answer(&served.url, &called, &request.body);
-                assert!(request.method != "HEAD" || status.starts_with('3') || body.is_empty());
-                served.requests.lock().unwrap().push(request);
-                let (location, body) = if status.starts_with('3') {
-                    (format!("Location: {body}\r\n"), String::new())
-                } else {
-                    (String::new(), body)
-                };
-                let _ = (&stream).write_all(
-                    format!(
-                        "HTTP/1.1 {status}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
-            }
-        });
-        stand_in
-    }
-
-    fn client(&self, kind: ForgeKind, repository: &str) -> ForgeClient {
-        self.client_with(kind, repository, Some(Token::Access("secret".into())))
-    }
-
-    fn client_with(&self, kind: ForgeKind, repository: &str, token: Option<Token>) -> ForgeClient {
-        ForgeClient::new(
-            Forge {
-                kind,
-                web_url: self.url.clone(),
-                api_url: self.url.clone(),
-                repository: repository.to_string(),
-            },
-            token,
-        )
-    }
-
-    fn requests(&self) -> Vec<Request> {
-        self.requests.lock().unwrap().clone()
-    }
-
-    /// Each request as `METHOD path?query`.
-    fn calls(&self) -> Vec<String> {
-        let requests = self.requests().into_iter();
-        requests
-            .map(|r| format!("{} {}", r.method, r.path))
-            .collect()
-    }
-
-    fn paths(&self) -> Vec<String> {
-        self.requests().into_iter().map(|r| r.path).collect()
-    }
-}
-
 /// The calls of `forge` that are not reads.
 fn write_calls(forge: &StandIn) -> Vec<String> {
     let mut calls = forge.calls();
     calls.retain(|call| !call.starts_with("GET "));
     calls
-}
-
-fn not_found() -> (&'static str, String) {
-    ("404 Not Found", r#"{"message":"Not Found"}"#.into())
-}
-
-fn ok(body: impl Into<String>) -> (&'static str, String) {
-    ("200 OK", body.into())
 }
 
 fn sha256(contents: &str) -> String {
@@ -505,6 +370,44 @@ fn reads_what_each_forge_says_of_the_repository() {
         assert_eq!(client.repository().unwrap(), &expected);
         assert_eq!(client.repository().unwrap(), &expected);
         assert_eq!(forge.requests().len(), asked + 1);
+    }
+}
+
+#[test]
+fn a_project_gitlab_hides_from_a_job_token_names_the_token_to_set() {
+    const HINT: &str = ". GitLab's CI_JOB_TOKEN cannot read the project: set GITLAB_TOKEN to an access token that can.";
+    let job = || Token::GitLabJob("secret".into());
+    for (status, token, is_hinted) in [
+        ("404 Not Found", job(), true),
+        ("403 Forbidden", job(), true),
+        ("500 Internal Server Error", job(), false),
+        ("404 Not Found", Token::Access("secret".into()), false),
+    ] {
+        let forge = StandIn::serve(move |_, _| (status, "{}".into()));
+        let client = forge.client_with(ForgeKind::GitLab, "owner/repo", Some(token));
+        let error = client.repository().unwrap_err().to_string();
+        let hint = if is_hinted { HINT } else { "" };
+        assert!(error.ends_with(&format!("{status}: {{}}{hint}")), "{error}");
+    }
+}
+
+#[test]
+fn a_diff_gitlab_hides_from_a_job_token_names_the_tokens_to_set() {
+    for (token, is_hinted) in [
+        (Token::GitLabJob("secret".into()), true),
+        (Token::Access("secret".into()), false),
+    ] {
+        let forge = StandIn::serve(|_, _| not_found());
+        let client = forge.client_with(ForgeKind::GitLab, "owner/repo", Some(token));
+        let error = client.added_files(7, ".sampo/changesets/").unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("404 Not Found"), "{error}");
+        for hint in [
+            "CI_JOB_TOKEN cannot read the files of a merge request in a private project",
+            "Set GITLAB_TOKEN, or SAMPO_COMMENT_TOKEN",
+        ] {
+            assert_eq!(error.contains(hint), is_hinted, "{error}");
+        }
     }
 }
 
@@ -1060,8 +963,364 @@ fn a_gitlab_job_token_is_refused_before_any_request() {
         .ensure_change_request("release/main", "main", "Release", "body")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("GITLAB_TOKEN"), "{error}");
+    assert!(error.contains("Set GITLAB_TOKEN"), "{error}");
     assert!(forge.requests().is_empty());
+}
+
+/// Where `kind` keeps the change request 7.
+fn change_request_path(kind: ForgeKind) -> &'static str {
+    match kind {
+        ForgeKind::GitLab => "/projects/owner%2Frepo/merge_requests/7",
+        _ => "/repos/owner/repo/pulls/7",
+    }
+}
+
+/// The answer to it, from `fork` when that is `Some(repository)`, which is `None` once deleted.
+fn change_request(kind: ForgeKind, fork: Option<Option<&str>>) -> String {
+    let source = fork.unwrap_or(Some("owner/repo"));
+    match kind {
+        ForgeKind::GitLab => json!({
+            "source_branch": "topic", "target_branch": "main", "sha": "c0ffee",
+            "description": null, "target_project_id": 1,
+            "source_project_id": source.map(|name| if name == "owner/repo" { 1 } else { 2 }),
+        }),
+        _ => json!({
+            "number": 7, "body": null,
+            "head": {
+                "ref": "topic", "sha": "c0ffee",
+                "repo": source.map(|name| json!({ "full_name": name })),
+            },
+            "base": { "ref": "main", "sha": "0ff", "repo": { "full_name": "owner/repo" } },
+        }),
+    }
+    .to_string()
+}
+
+#[test]
+fn a_change_request_says_whether_it_comes_from_a_fork() {
+    for kind in KINDS {
+        for (fork, from_fork) in [
+            (None, false),
+            (Some(Some("ann/repo")), true),
+            (Some(None), true),
+        ] {
+            let forge = StandIn::serve(move |_, path| {
+                assert_eq!(path, change_request_path(kind));
+                ok(change_request(kind, fork))
+            });
+            let details = forge.client(kind, "owner/repo").change_request(7).unwrap();
+            assert_eq!(
+                details,
+                ChangeRequestDetails {
+                    head_branch: "topic".into(),
+                    base_branch: "main".into(),
+                    head_commit: "c0ffee".into(),
+                    body: String::new(),
+                    from_fork,
+                }
+            );
+        }
+    }
+}
+
+/// Anyone who reads the repository can open one there, which names no fork.
+#[test]
+fn a_pull_request_without_a_branch_counts_as_a_fork() {
+    let answer = change_request(ForgeKind::Forgejo, None).replace("topic", "refs/pull/7/head");
+    let forge = StandIn::serve(move |_, _| ok(answer.clone()));
+    let client = forge.client(ForgeKind::Forgejo, "owner/repo");
+    assert!(client.change_request(7).unwrap().from_fork);
+}
+
+/// The files of a change request as `kind` lists them, each with what became of it. A renamed one
+/// is `old => new`.
+fn changed_files(kind: ForgeKind, files: &[(&str, &str)]) -> String {
+    let files = files.iter().map(|(path, status)| {
+        let (old, path) = path.split_once(" => ").unwrap_or((path, path));
+        match kind {
+            ForgeKind::GitLab => json!({
+                "old_path": old, "new_path": path, "new_file": *status == "added",
+                "renamed_file": *status == "renamed", "deleted_file": *status == "removed",
+            }),
+            _ => json!({
+                "filename": path, "status": status,
+                "previous_filename": (old != path).then_some(old),
+                "contents_url": "https://elsewhere.example/contents",
+                "raw_url": "https://elsewhere.example/raw",
+            }),
+        }
+    });
+    Value::from_iter(files).to_string()
+}
+
+#[test]
+fn only_the_files_a_change_request_brings_are_listed_whatever_the_page() {
+    for kind in KINDS {
+        let forge = StandIn::serve(move |_, path| {
+            let suffix = if kind == ForgeKind::GitLab {
+                "diffs"
+            } else {
+                "files"
+            };
+            let list = format!("{}/{suffix}?", change_request_path(kind));
+            assert!(path.starts_with(&list), "{path}");
+            let page = path.rsplit_once("&page=").unwrap().1;
+            ok(match page {
+                "1" => changed_files(
+                    kind,
+                    &[
+                        (".sampo/changesets/one.md", "added"),
+                        (
+                            ".sampo/changesets/old.md => .sampo/changesets/renamed.md",
+                            "renamed",
+                        ),
+                        (".sampo/changesets/removed.md", "removed"),
+                        (".sampo/changesets/edited.md", "modified"),
+                        ("src/main.rs", "added"),
+                    ],
+                ),
+                "2" => changed_files(
+                    kind,
+                    &[
+                        (".sampo/changesets-old/no.md", "added"),
+                        (".sampo/changesets/two.md", "added"),
+                        (
+                            ".changeset/moved.md => .sampo/changesets/moved.md",
+                            "renamed",
+                        ),
+                    ],
+                ),
+                _ if kind == ForgeKind::Forgejo => "null".into(),
+                _ => "[]".into(),
+            })
+        });
+        let client = forge.client(kind, "owner/repo");
+        assert_eq!(
+            client.added_files(7, ".sampo/changesets/").unwrap(),
+            [
+                ".sampo/changesets/one.md",
+                ".sampo/changesets/two.md",
+                ".sampo/changesets/moved.md"
+            ]
+        );
+        assert_eq!(forge.calls().len(), 3);
+    }
+}
+
+#[test]
+fn a_list_too_long_to_read_is_an_error() {
+    let forge = StandIn::serve(|_, path| {
+        let page = path.rsplit_once("&page=").unwrap().1;
+        ok(changed_files(ForgeKind::GitHub, &[(page, "added")]))
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    let error = client.added_files(7, "").unwrap_err().to_string();
+    assert!(error.contains("too long"), "{error}");
+}
+
+#[test]
+fn a_file_is_read_at_a_commit_from_the_repository_itself() {
+    const PATH: &str = ".sampo/changesets/été?#1.md";
+    // "héllo\n", on two lines as GitHub sends it.
+    const ENCODED: &str = "aMOpbG\nxvCg==\n";
+    for kind in KINDS {
+        let forge = StandIn::serve(move |_, path| {
+            let expected = match kind {
+                ForgeKind::GitLab => {
+                    "/projects/owner%2Frepo/repository/files/.sampo%2Fchangesets%2F%C3%A9t%C3%A9%3F%231.md?ref=c0ffee"
+                }
+                _ => {
+                    "/repos/owner/repo/contents/.sampo/changesets/%C3%A9t%C3%A9%3F%231.md?ref=c0ffee"
+                }
+            };
+            assert_eq!(path, expected);
+            ok(json!({ "content": ENCODED, "encoding": "base64" }).to_string())
+        });
+        let client = forge.client(kind, "owner/repo");
+        assert_eq!(client.file_at(PATH, "c0ffee").unwrap(), "héllo\n");
+        assert_eq!(forge.requests()[0].credentials, [credential(kind)]);
+    }
+
+    let submodule = StandIn::serve(|_, _| ok(r#"{"type":"submodule","content":null}"#));
+    let client = submodule.client(ForgeKind::Forgejo, "owner/repo");
+    let error = client.file_at("a.md", "c0ffee").unwrap_err().to_string();
+    assert!(error.contains("not a file"), "{error}");
+}
+
+const MARKER: &str = "<!-- marker -->";
+
+/// A forge whose change request 7 has the comments `existing`, as (id, author, body), and whose
+/// token is `sampo`'s, unless it does not say.
+fn commented(kind: ForgeKind, existing: &[(u64, Option<&str>, &str)], says_who: bool) -> StandIn {
+    let login = if kind == ForgeKind::GitLab {
+        "username"
+    } else {
+        "login"
+    };
+    let account = |name: &str| json!({ "id": 1, login: name });
+    let list = Value::from_iter(existing.iter().map(|(id, author, body)| {
+        let author = author.map(account);
+        json!({ "id": id, "body": body, "user": author, "author": author })
+    }))
+    .to_string();
+    let me = account("sampo").to_string();
+    StandIn::serve_writes(move |_, request, _| match request {
+        // Forgejo and Gitea answer every page alike.
+        r if r.starts_with("GET /repos/owner/repo/issues/7/comments?")
+            || r.starts_with("GET /projects/owner%2Frepo/merge_requests/7/notes?") =>
+        {
+            ok(list.clone())
+        }
+        "GET /user" | "POST /graphql" if !says_who => (
+            "403 Forbidden",
+            r#"{"message":"Resource not accessible"}"#.into(),
+        ),
+        "GET /user" if kind != ForgeKind::GitHub => ok(me.clone()),
+        "POST /graphql" => ok(r#"{"data":{"viewer":{"login":"sampo"}}}"#),
+        r if r.starts_with("GET ") => not_found(),
+        r if r.starts_with("POST ") => ("201 Created", r#"{"id":9}"#.into()),
+        _ => ok(r#"{"id":9}"#),
+    })
+}
+
+/// The requests that write a comment, with its text.
+fn comments_written(forge: &StandIn) -> Vec<(String, String)> {
+    let requests = forge.requests().into_iter();
+    requests
+        .filter(|request| request.method != "GET" && request.path != "/graphql")
+        .map(|request| {
+            let body = request.json()["body"].as_str().unwrap().to_string();
+            (format!("{} {}", request.method, request.path), body)
+        })
+        .collect()
+}
+
+#[test]
+fn a_change_request_keeps_one_comment() {
+    let old = format!("{MARKER}\nold");
+    let new = format!("{MARKER}\nnew\n");
+    let quoted = format!("> {MARKER}\nold");
+    // GitLab trims the end, and some forges store the line endings of a form.
+    let stored = format!("{MARKER}\r\nnew");
+    for kind in KINDS {
+        let (create, update) = match kind {
+            ForgeKind::GitLab => (
+                "POST /projects/owner%2Frepo/merge_requests/7/notes",
+                "PUT /projects/owner%2Frepo/merge_requests/7/notes/5",
+            ),
+            _ => (
+                "POST /repos/owner/repo/issues/7/comments",
+                "PATCH /repos/owner/repo/issues/comments/5",
+            ),
+        };
+        for (existing, outcome, call) in [
+            (&[][..], CommentOutcome::Created, Some(create)),
+            (
+                &[(4, Some("sampo"), quoted.as_str())],
+                CommentOutcome::Created,
+                Some(create),
+            ),
+            // Anyone can write the marker.
+            (
+                &[(3, Some("mallory"), old.as_str()), (4, None, &old)],
+                CommentOutcome::Created,
+                Some(create),
+            ),
+            (
+                &[(3, Some("mallory"), old.as_str()), (5, Some("sampo"), &old)],
+                CommentOutcome::Updated,
+                Some(update),
+            ),
+            (
+                &[(5, Some("sampo"), stored.as_str())],
+                CommentOutcome::Unchanged,
+                None,
+            ),
+        ] {
+            let forge = commented(kind, existing, true);
+            let client = forge.client(kind, "owner/repo");
+            assert_eq!(client.upsert_comment(7, MARKER, "new\n").unwrap(), outcome);
+            let expected: Vec<_> = call
+                .map(|call| (call.into(), new.clone()))
+                .into_iter()
+                .collect();
+            assert_eq!(comments_written(&forge), expected, "{kind}");
+            assert!(
+                forge
+                    .requests()
+                    .iter()
+                    .all(|r| r.credentials == [credential(kind)])
+            );
+        }
+    }
+}
+
+#[test]
+fn no_comment_is_written_when_the_forge_does_not_say_whose_the_marked_one_is() {
+    let marked = format!("{MARKER}\nold");
+    for kind in KINDS {
+        let forge = commented(kind, &[(5, Some("someone"), &marked)], false);
+        let client = forge.client(kind, "owner/repo");
+        let error = client.upsert_comment(7, MARKER, "new").unwrap_err();
+        assert!(error.to_string().contains("whose token this is"), "{error}");
+        assert!(comments_written(&forge).is_empty());
+
+        // The first comment needs no answer.
+        let forge = commented(kind, &[(5, Some("someone"), "Hello")], false);
+        let client = forge.client(kind, "owner/repo");
+        let outcome = client.upsert_comment(7, MARKER, "new").unwrap();
+        assert_eq!(outcome, CommentOutcome::Created);
+    }
+}
+
+#[test]
+fn a_gitlab_job_token_comments_on_nothing_and_asks_nothing() {
+    let forge = StandIn::serve_writes(|_, _, _| ok("[]"));
+    let token = Some(Token::GitLabJob("secret".into()));
+    let client = forge.client_with(ForgeKind::GitLab, "owner/repo", token);
+    let error = client.upsert_comment(7, MARKER, "new").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Set GITLAB_TOKEN, or SAMPO_COMMENT_TOKEN"),
+        "{error}"
+    );
+    assert!(forge.requests().is_empty());
+}
+
+/// GitLab would run them as the account of the token.
+#[test]
+fn a_comment_holds_no_gitlab_quick_action() {
+    let text = "- Added.\n/approve\r\n  /merge\r/close\n\n- a / b\n";
+    for kind in KINDS {
+        let forge = commented(kind, &[], true);
+        let client = forge.client(kind, "owner/repo");
+        client.upsert_comment(7, MARKER, text).unwrap();
+        let expected = if kind == ForgeKind::GitLab {
+            "- Added.\n\\/approve\n  \\/merge\n\\/close\n\n- a / b\n"
+        } else {
+            text
+        };
+        assert_eq!(
+            comments_written(&forge)[0].1,
+            format!("{MARKER}\n{expected}")
+        );
+    }
+}
+
+#[test]
+fn the_token_of_a_check_never_leaves_the_instance() {
+    let elsewhere = StandIn::serve(|_, _| ok("[]"));
+    for kind in KINDS {
+        let url = elsewhere.url.clone();
+        let forge = StandIn::serve_writes(move |_, _, _| ("302 Found", format!("{url}/x")));
+        let client = forge.client(kind, "owner/repo");
+        assert!(client.change_request(7).is_err());
+        assert!(client.added_files(7, "").is_err());
+        assert!(client.file_at("a.md", "c0ffee").is_err());
+        assert!(client.upsert_comment(7, MARKER, "new").is_err());
+    }
+    assert!(elsewhere.requests().is_empty());
 }
 
 /// Files whose content is their name.
@@ -1919,6 +2178,9 @@ fn what_only_github_has_is_refused_elsewhere_before_any_request() {
 /// `|head|base|new-tag` after them also writes, so only on a throwaway repository: `head` is a
 /// pushed branch ahead of `base`, with no open change request, and `new-tag` a pushed tag without
 /// a release.
+///
+/// `SAMPO_LIVE_CHANGE_REQUEST` is the number of an open change request that adds a changeset, a
+/// fork's at best, on which the test comments.
 #[test]
 #[ignore = "needs a real instance"]
 fn live_instance_answers_every_call() {
@@ -1973,11 +2235,35 @@ fn live_instance_answers_every_call() {
         println!("{asset:?}\n  {}", saved.sha256);
     }
 
+    if let Ok(number) = std::env::var("SAMPO_LIVE_CHANGE_REQUEST") {
+        live_check(&client, number.parse().expect("a number"));
+    }
     match *writes {
         [] => {}
         [head, base, new_tag] => live_writes(&client, head, base, new_tag),
         _ => panic!("the writes take head|base|new-tag"),
     }
+}
+
+fn live_check(client: &ForgeClient, number: u64) {
+    let details = client.change_request(number).unwrap();
+    println!("{details:?}");
+    let changesets = client.added_files(number, ".sampo/changesets/").unwrap();
+    assert!(!changesets.is_empty());
+    for path in &changesets {
+        println!(
+            "{path}\n{}",
+            client.file_at(path, &details.head_commit).unwrap()
+        );
+    }
+
+    let comment = |text| client.upsert_comment(number, "<!-- sampo-live-test -->", text);
+    comment("First text.\n").unwrap();
+    assert_eq!(comment("Second text.\n").unwrap(), CommentOutcome::Updated);
+    assert_eq!(
+        comment("Second text.\n").unwrap(),
+        CommentOutcome::Unchanged
+    );
 }
 
 fn live_writes(client: &ForgeClient, head: &str, base: &str, tag: &str) {

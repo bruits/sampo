@@ -1,148 +1,14 @@
-use crate::error::{ActionError, Result};
-use sampo_core::errors::SampoError;
-use sampo_core::format_markdown_list_item;
-use sampo_core::types::{
-    ChangelogCategory, PackageSpecifier, SpecResolution, format_ambiguity_options,
-};
-use sampo_core::{
-    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, ForgeClient, PublishExtraArgs,
-    PublishOutput, detect_all_dependency_explanations, discover_workspace,
-    enrich_changeset_message, filter_prerelease_entries, get_commit_hash_for_path, load_changesets,
-    mirror_parents, run_publish as core_publish, run_release as core_release,
-    run_stabilize_release as core_stabilize_release,
+use super::options::Signature;
+use crate::errors::{Result, SampoError};
+use crate::types::{ChangelogCategory, PackageSpecifier, SpecResolution, format_ambiguity_options};
+use crate::{
+    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, ForgeClient, Workspace,
+    detect_all_dependency_explanations, discover_workspace, enrich_changeset_message,
+    filter_prerelease_entries, format_markdown_list_item, get_commit_hash_for_path,
+    load_changesets, mirror_parents,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
-
-fn set_cargo_env_var(value: &str) {
-    unsafe {
-        std::env::set_var("CARGO_REGISTRY_TOKEN", value);
-    }
-}
-
-#[derive(Debug)]
-pub struct ReleasePlan {
-    pub has_changes: bool,
-    /// key: canonical identifier, value: (display name, old version, new version)
-    pub releases: BTreeMap<String, (String, String, String)>,
-}
-
-/// Run sampo release and capture the plan
-pub fn capture_release_plan(workspace: &Path) -> Result<ReleasePlan> {
-    let release_output =
-        core_release(workspace, true).map_err(|e| ActionError::SampoCommandFailed {
-            operation: "release-plan".to_string(),
-            message: format!("Release plan failed: {}", e),
-        })?;
-
-    let has_changes = !release_output.released_packages.is_empty();
-    let mut releases: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-    if has_changes {
-        for pkg in release_output.released_packages {
-            releases.insert(pkg.identifier, (pkg.name, pkg.old_version, pkg.new_version));
-        }
-    }
-
-    Ok(ReleasePlan {
-        has_changes,
-        releases,
-    })
-}
-
-/// Execute sampo release
-pub fn run_release(workspace: &Path, dry_run: bool, cargo_token: Option<&str>) -> Result<()> {
-    // Set cargo token if provided
-    if let Some(token) = cargo_token {
-        set_cargo_env_var(token);
-    }
-
-    core_release(workspace, dry_run).map_err(|e| ActionError::SampoCommandFailed {
-        operation: "release".to_string(),
-        message: format!("sampo release failed: {}", e),
-    })?;
-
-    Ok(())
-}
-
-/// Execute sampo publish and return information about created/would-be-created tags
-pub fn run_publish(
-    workspace: &Path,
-    dry_run: bool,
-    extra_args: &PublishExtraArgs,
-    cargo_token: Option<&str>,
-) -> Result<PublishOutput> {
-    // Set cargo token if provided
-    if let Some(token) = cargo_token {
-        set_cargo_env_var(token);
-    }
-
-    core_publish(workspace, dry_run, extra_args).map_err(|e| match e {
-        SampoError::PartialPublish { tags, source } => ActionError::PartialPublish {
-            tags,
-            source: *source,
-        },
-        e => ActionError::SampoCommandFailed {
-            operation: "publish".to_string(),
-            message: format!("sampo publish failed: {}", e),
-        },
-    })
-}
-
-pub fn check_distribute_config(workspace: &Path) -> Result<()> {
-    sampo_core::check_distribute_config(workspace).map_err(|e| ActionError::SampoCommandFailed {
-        operation: "distribute".to_string(),
-        message: e.to_string(),
-    })
-}
-
-pub fn run_distribute(workspace: &Path, dry_run: bool, tags: &[String]) -> Result<()> {
-    sampo_core::run_distribute(workspace, dry_run, tags)
-        .map(|_| ())
-        .map_err(|e| ActionError::SampoCommandFailed {
-            operation: "distribute".to_string(),
-            message: e.to_string(),
-        })
-}
-
-/// Dry-run stabilize release to compute the stable version plan.
-pub fn capture_stabilize_plan(workspace: &Path) -> Result<ReleasePlan> {
-    let release_output =
-        core_stabilize_release(workspace, true).map_err(|e| ActionError::SampoCommandFailed {
-            operation: "stabilize-plan".to_string(),
-            message: format!("Stabilize plan failed: {}", e),
-        })?;
-
-    let has_changes = !release_output.released_packages.is_empty();
-    let mut releases: BTreeMap<String, (String, String, String)> = BTreeMap::new();
-    if has_changes {
-        for pkg in release_output.released_packages {
-            releases.insert(pkg.identifier, (pkg.name, pkg.old_version, pkg.new_version));
-        }
-    }
-
-    Ok(ReleasePlan {
-        has_changes,
-        releases,
-    })
-}
-
-/// Execute stabilize release (prerelease → stable).
-pub fn run_stabilize_release(
-    workspace: &Path,
-    dry_run: bool,
-    cargo_token: Option<&str>,
-) -> Result<()> {
-    if let Some(token) = cargo_token {
-        set_cargo_env_var(token);
-    }
-
-    core_stabilize_release(workspace, dry_run).map_err(|e| ActionError::SampoCommandFailed {
-        operation: "stabilize-release".to_string(),
-        message: format!("sampo stabilize release failed: {}", e),
-    })?;
-
-    Ok(())
-}
 
 /// Compute a markdown PR body summarizing the pending release by crate,
 /// grouping changes by semantic bump type, and showing old -> new versions.
@@ -151,26 +17,25 @@ pub fn run_stabilize_release(
 /// * `workspace` - Path to the workspace root
 /// * `releases` - Planned releases
 /// * `config` - Configuration reference to use for dependency policies and GitHub settings
+/// * `signature` - Who the body says it comes from
 /// * `stabilize` - Whether the plan stabilizes pre-releases, which uses every preserved changeset,
 ///   not only those of packages that left pre-release mode
 ///
 /// # Returns
 /// A formatted markdown string for the PR body, or empty string if no releases are planned
-pub fn build_release_pr_body(
+pub(super) fn build_release_pr_body(
     workspace: &Path,
     releases: &BTreeMap<String, (String, String, String)>,
     config: &Config,
     stabilize: bool,
+    signature: Signature,
 ) -> Result<String> {
     if releases.is_empty() {
         return Ok(String::new());
     }
 
     // Load workspace for dependency explanations
-    let ws = discover_workspace(workspace).map_err(|e| ActionError::SampoCommandFailed {
-        operation: "workspace-discovery".into(),
-        message: e.to_string(),
-    })?;
+    let ws = discover_workspace(workspace)?;
 
     let changesets_dir = workspace.join(".sampo").join("changesets");
     let mut changesets = load_changesets(&changesets_dir, &config.changesets_tags)?;
@@ -257,7 +122,8 @@ pub fn build_release_pr_body(
     // Compose header
     let mut output = String::new();
     output.push_str("This PR was generated by ");
-    output.push_str("[Sampo GitHub Action](https://github.com/bruits/sampo/blob/main/crates/sampo-github-action/README.md).");
+    output.push_str(signature.link());
+    output.push('.');
     output.push_str(" When you're ready to do a release, you can merge this and the packages will be published automatically. ");
     output.push_str("Not ready yet? Just keep adding changesets to the default branch, and this PR will stay up to date.\n\n");
 
@@ -325,40 +191,36 @@ pub fn build_release_pr_body(
     Ok(output)
 }
 
-fn resolve_specifier_identifier(
-    workspace: &sampo_core::Workspace,
-    spec: &PackageSpecifier,
-) -> Result<String> {
+fn resolve_specifier_identifier(workspace: &Workspace, spec: &PackageSpecifier) -> Result<String> {
     match workspace.resolve_specifier(spec) {
         SpecResolution::Match(info) => Ok(info.canonical_identifier().to_string()),
         SpecResolution::NotFound { query } => {
             let error = if let Some(identifier) = query.identifier() {
-                sampo_core::errors::SampoError::Changeset(format!(
+                SampoError::Changeset(format!(
                     "Changeset references '{}', but it was not found in the workspace.",
                     identifier
                 ))
             } else {
-                sampo_core::errors::SampoError::Changeset(format!(
+                SampoError::Changeset(format!(
                     "Changeset references '{}', but no matching package exists in the workspace.",
                     query.base_name()
                 ))
             };
-            Err(error.into())
+            Err(error)
         }
         SpecResolution::Ambiguous { query, matches } => {
             let options = format_ambiguity_options(&matches);
-            Err(sampo_core::errors::SampoError::Changeset(format!(
+            Err(SampoError::Changeset(format!(
                 "Changeset references '{}', which matches multiple packages. Disambiguate using one of: {}.",
                 query.base_name(),
                 options
-            ))
-            .into())
+            )))
         }
     }
 }
 
 fn display_label_for_release(
-    workspace: &sampo_core::Workspace,
+    workspace: &Workspace,
     identifier: &str,
     include_kind: bool,
     fallback: &str,
@@ -407,47 +269,8 @@ fn append_bump_only_packages(output: &mut String, packages: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
-
-    static ENV_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn env_lock() -> &'static Mutex<()> {
-        ENV_MUTEX.get_or_init(|| Mutex::new(()))
-    }
-
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<String>,
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl EnvVarGuard {
-        fn set_branch(value: &str) -> Self {
-            let key = "SAMPO_RELEASE_BRANCH";
-            let lock = env_lock().lock().unwrap();
-            let original = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self {
-                key,
-                original,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if let Some(ref value) = self.original {
-                    std::env::set_var(self.key, value);
-                } else {
-                    std::env::remove_var(self.key);
-                }
-            }
-        }
-    }
+    use crate::ci::release_pr::{capture_release_plan, capture_stabilize_plan};
+    use crate::git::override_current_branch_for_tests;
 
     #[test]
     fn test_append_changes_section() {
@@ -507,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_dependency_updates_in_pr_body() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -549,10 +372,17 @@ mod tests {
         .unwrap();
 
         // Compute the release plan using core logic (structured)
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         assert!(plan.has_changes);
         let config = Config::default();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         // Should contain dependency update information for package a
         assert!(pr_body.contains("## a 0.1.0 -> 0.1.1"));
@@ -563,7 +393,7 @@ mod tests {
 
     #[test]
     fn test_fixed_dependencies_in_pr_body() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -614,10 +444,17 @@ mod tests {
         .unwrap();
 
         // Compute the plan using core logic and the fixed dependency config
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         assert!(plan.has_changes);
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         // Should contain information for both packages with same version
         assert!(pr_body.contains("## a 1.0.0 -> 2.0.0"));
@@ -629,7 +466,7 @@ mod tests {
 
     #[test]
     fn test_mirrors_are_left_out_of_pr_body() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -660,10 +497,17 @@ mod tests {
         )
         .unwrap();
 
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         assert!(plan.releases.contains_key("cargo/bin"));
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         assert!(pr_body.contains("## cli 1.0.0 -> 1.1.0"), "{pr_body}");
         assert!(!pr_body.contains("bin"), "{pr_body}");
@@ -671,7 +515,7 @@ mod tests {
 
     #[test]
     fn test_fixed_dependencies_without_actual_dependency() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -722,10 +566,17 @@ mod tests {
         .unwrap();
 
         // Compute the plan using core logic and the fixed dependency config
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         assert!(plan.has_changes);
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         println!("PR Body:\n{}", pr_body);
 
@@ -740,7 +591,7 @@ mod tests {
 
     #[test]
     fn test_collapsed_automatic_entries_in_pr_body() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -777,9 +628,16 @@ mod tests {
         )
         .unwrap();
 
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         assert!(
             pr_body.contains(
@@ -800,7 +658,7 @@ mod tests {
 
     #[test]
     fn test_stabilize_pr_body_includes_preserved_changesets() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -834,8 +692,8 @@ mod tests {
         .unwrap();
 
         let commit = |message: &str| {
-            crate::git::git(&["add", "-A"], Some(root)).unwrap();
-            crate::git::git(
+            crate::ci::git::git(&["add", "-A"], Some(root)).unwrap();
+            crate::ci::git::git(
                 &[
                     "-c",
                     "user.name=Test",
@@ -859,7 +717,7 @@ mod tests {
                 .unwrap();
             String::from_utf8(output.stdout).unwrap().trim().to_string()
         };
-        crate::git::git(&["init", "-q"], Some(root)).unwrap();
+        crate::ci::git::git(&["init", "-q"], Some(root)).unwrap();
         let added = commit("add changeset");
         fs::rename(
             sampo_dir.join("changesets/a-minor.md"),
@@ -868,9 +726,11 @@ mod tests {
         .unwrap();
         let moved = commit("pre-release");
 
-        let plan = capture_stabilize_plan(root).unwrap();
+        let plan = capture_stabilize_plan(root, "main").unwrap();
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, true).unwrap();
+        let pr_body =
+            build_release_pr_body(root, &plan.releases, &config, true, Signature::GitHubAction)
+                .unwrap();
 
         assert!(
             pr_body.contains("## a 0.2.0-alpha.2 -> 0.2.0\n\n### Minor changes\n\n- "),
@@ -883,7 +743,7 @@ mod tests {
 
     #[test]
     fn test_release_pr_body_after_pre_exit_includes_preserved_changesets() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -907,12 +767,19 @@ mod tests {
             "---\na: minor\n---\n\nfeat: a adds new feature\n",
         )
         .unwrap();
-        core_release(root, false).unwrap();
-        sampo_core::exit_prerelease(root, &[String::from("a")]).unwrap();
+        crate::run_release(root, false).unwrap();
+        crate::exit_prerelease(root, &[String::from("a")]).unwrap();
 
-        let plan = capture_release_plan(root).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
         let config = Config::load(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         assert!(
             pr_body.contains(
@@ -924,7 +791,7 @@ mod tests {
 
     #[test]
     fn test_capture_plan_and_pr_body_end_to_end() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         use std::fs;
         // Setup a minimal workspace with one crate and a minor changeset
         let temp = tempfile::tempdir().unwrap();
@@ -957,7 +824,7 @@ mod tests {
         .unwrap();
 
         // Capture release plan (dry-run) using core logic
-        let plan = capture_release_plan(root).expect("plan should succeed");
+        let plan = capture_release_plan(root, "main").expect("plan should succeed");
         assert!(plan.has_changes);
         assert_eq!(
             plan.releases.get("cargo/example"),
@@ -970,7 +837,14 @@ mod tests {
 
         // Build PR body from the structured plan
         let config = Config::load(root).unwrap_or_default();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         // Ensure PR body uses the changelog layout
         assert!(pr_body.contains("## example 0.1.0 -> 0.2.0"));
@@ -980,7 +854,7 @@ mod tests {
 
     #[test]
     fn the_pr_body_links_commits_to_the_configured_forge() {
-        let _branch = EnvVarGuard::set_branch("main");
+        let _branch = override_current_branch_for_tests("main");
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let write = |path: &str, contents: &str| {
@@ -1026,8 +900,15 @@ mod tests {
         }
 
         let config = Config::load(root).unwrap();
-        let plan = capture_release_plan(root).unwrap();
-        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+        let plan = capture_release_plan(root, "main").unwrap();
+        let pr_body = build_release_pr_body(
+            root,
+            &plan.releases,
+            &config,
+            false,
+            Signature::GitHubAction,
+        )
+        .unwrap();
 
         assert!(
             pr_body.contains("](http://127.0.0.1:9/group/project/-/commit/"),
@@ -1037,5 +918,38 @@ mod tests {
             pr_body.contains("Added a thing. — Thanks Ann!"),
             "{pr_body}"
         );
+    }
+
+    #[test]
+    fn the_body_names_the_front_end_that_wrote_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join(".sampo")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"example\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        let versions = ("example".into(), "0.1.0".into(), "0.2.0".into());
+        let releases = BTreeMap::from([("cargo/example".to_string(), versions)]);
+        for (signature, link) in [
+            (
+                Signature::GitHubAction,
+                "[Sampo GitHub Action](https://github.com/bruits/sampo/blob/main/crates/sampo-github-action/README.md)",
+            ),
+            (
+                Signature::Cli,
+                "[Sampo](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md#any-ci)",
+            ),
+        ] {
+            let body = build_release_pr_body(root, &releases, &Config::default(), false, signature)
+                .unwrap();
+            assert!(
+                body.starts_with(&format!(
+                    "This PR was generated by {link}. When you're ready to do a release, you can merge this"
+                )),
+                "{body}"
+            );
+        }
     }
 }

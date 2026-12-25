@@ -18,10 +18,11 @@ use std::str::FromStr;
 use std::sync::Once;
 
 pub use client::{
-    Asset, ChangeRequest, Download, ForgeClient, Release, ReleaseAsset, ReleaseOutcome,
-    ReleaseRequest, ReleaseState, Repository,
+    Asset, ChangeRequest, ChangeRequestDetails, CommentOutcome, Download, ForgeClient, Release,
+    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
 };
 pub use github::{TreeEntry, TreeSource};
+pub(crate) use rest::is_agit_branch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForgeKind {
@@ -144,7 +145,7 @@ impl ForgeKind {
     }
 
     /// The variables a token for this forge goes by, the first one set wins.
-    fn token_variables(self) -> &'static [&'static str] {
+    pub(crate) fn token_variables(self) -> &'static [&'static str] {
         match self {
             Self::GitHub => &["GITHUB_TOKEN", "GH_TOKEN"],
             Self::GitLab => &["GITLAB_TOKEN"],
@@ -175,6 +176,9 @@ impl ForgeKind {
     }
 }
 
+/// The user name GitLab reserves for the token of a job.
+pub(crate) const GITLAB_JOB_USER: &str = "gitlab-ci-token";
+
 /// What authenticates against a forge's API.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Token {
@@ -182,6 +186,24 @@ pub enum Token {
     Access(String),
     /// GitLab's `CI_JOB_TOKEN`, which goes in a header of its own and has fewer rights.
     GitLabJob(String),
+}
+
+impl Token {
+    pub(crate) fn secret(&self) -> &str {
+        match self {
+            Self::Access(token) | Self::GitLabJob(token) => token,
+        }
+    }
+
+    /// The user name that goes with this token when git sends it as a password.
+    pub(crate) fn git_user(&self, kind: ForgeKind) -> &'static str {
+        match (self, kind) {
+            (Self::GitLabJob(_), _) => GITLAB_JOB_USER,
+            (Self::Access(_), ForgeKind::GitLab) => "oauth2",
+            // Forgejo and Gitea take any name.
+            (Self::Access(_), _) => "x-access-token",
+        }
+    }
 }
 
 impl fmt::Debug for Token {
@@ -216,7 +238,7 @@ impl Forge {
     /// `config`, `GITHUB_REPOSITORY` set by hand, or the `origin` remote say: those name the forge
     /// changelogs link to, which can be the upstream of a fork, or the origin of a mirror. Any
     /// other CI says nothing of its forge, so it is the one [`Self::resolve`] gives.
-    pub fn of_ci_run(root: &Path, config: &Config) -> Option<Self> {
+    pub(crate) fn of_ci_run(root: &Path, config: &Config) -> Option<Self> {
         Self::of_ci_run_from(config, &env_var, origin_url(root).as_deref()).map(warned)
     }
 
@@ -400,11 +422,7 @@ impl Forge {
             .iter()
             .filter_map(|name| env(name))
             .collect();
-        let at_home = ci.is_some_and(|ci| {
-            let [web_var, ..] = ci.ci_variables();
-            let instance = env(web_var).and_then(|url| normalize_url(&url));
-            ci.is_like(self.kind) && instance.as_deref().or(ci.public_url()) == Some(&self.web_url)
-        });
+        let at_home = self.is_home_of(ci, env);
 
         let named = self
             .kind
@@ -422,17 +440,28 @@ impl Forge {
         )
     }
 
-    /// The variable to set by hand where [`Self::token`] finds none: the first one the CI does not
-    /// keep for its own instance, if any.
+    /// Whether a job of `ci` runs on this very instance.
+    fn is_home_of(&self, ci: Option<ForgeKind>, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        ci.is_some_and(|ci| {
+            let [web_var, ..] = ci.ci_variables();
+            let instance = env(web_var).and_then(|url| normalize_url(&url));
+            ci.is_like(self.kind) && instance.as_deref().or(ci.public_url()) == Some(&self.web_url)
+        })
+    }
+
+    /// The variable to set by hand where [`Self::token`] finds none: the first one, or away from
+    /// the instance of the CI, the first one it does not keep for that instance, if any.
     pub(crate) fn token_variable(&self) -> Option<&'static str> {
         self.token_variable_from(&env_var)
     }
 
     fn token_variable_from(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+        let ci = ForgeKind::of_ci(env);
         let kept = match self.kind {
+            _ if self.is_home_of(ci, env) => &[][..],
             // Usually the token of a job, `GH_TOKEN` never is.
             ForgeKind::GitHub => &["GITHUB_TOKEN"][..],
-            _ => ForgeKind::of_ci(env).map_or(&[][..], ForgeKind::job_token_variables),
+            _ => ci.map_or(&[][..], ForgeKind::job_token_variables),
         };
         let mut variables = self.kind.token_variables().iter().copied();
         variables.find(|name| !kept.contains(name))
@@ -451,6 +480,24 @@ impl Forge {
                 || self.web_url.clone(),
                 |url| url.trim_end_matches('/').to_string(),
             )
+    }
+
+    /// `remote` without its user name and password, when it is an HTTP address on this instance.
+    pub(crate) fn http_remote(&self, remote: &str) -> Option<Url> {
+        let mut remote = Url::parse(remote).ok()?;
+        let instance = Url::parse(&self.web_url).ok()?;
+        let on_instance = matches!(remote.scheme(), "https" | "http")
+            && remote.origin() == instance.origin()
+            && remote
+                .path()
+                .strip_prefix(instance.path().trim_end_matches('/'))?
+                .starts_with('/');
+        if !on_instance {
+            return None;
+        }
+        remote.set_username("").ok()?;
+        remote.set_password(None).ok()?;
+        Some(remote)
     }
 
     pub fn commit_url(&self, sha: &str) -> String {
@@ -1519,6 +1566,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_remote_on_the_instance_loses_its_credentials() {
+        let gitlab = forge(ForgeKind::GitLab, "https://example.com/gitlab", "", "g/p").unwrap();
+        for (remote, expected) in [
+            (
+                "https://gitlab-ci-token:job@example.com/gitlab/g/p.git",
+                Some("https://example.com/gitlab/g/p.git"),
+            ),
+            (
+                "https://example.com:443/gitlab/g/p.git",
+                Some("https://example.com/gitlab/g/p.git"),
+            ),
+            ("https://example.com/gitlab-other/g/p.git", None),
+            ("https://example.com/g/p.git", None),
+            ("https://example.com:8443/gitlab/g/p.git", None),
+            // A token must not travel in clear.
+            ("http://example.com/gitlab/g/p.git", None),
+            ("https://example.com.evil.org/gitlab/g/p.git", None),
+            ("git@example.com:g/p.git", None),
+            ("ssh://git@example.com/gitlab/g/p.git", None),
+            ("/srv/git/p.git", None),
+        ] {
+            assert_eq!(
+                gitlab.http_remote(remote).as_ref().map(Url::as_str),
+                expected,
+                "{remote}"
+            );
+        }
+    }
+
     fn token(kind: ForgeKind, web_url: &str, env: &[(&str, &str)]) -> Option<Token> {
         let env = |name: &str| {
             env.iter()
@@ -1700,6 +1777,50 @@ mod tests {
             assert_eq!(variable(ForgeKind::Gitea, ci), Some("GITEA_TOKEN"), "{ci}");
             let forgejo = (ci != "FORGEJO_ACTIONS").then_some("FORGEJO_TOKEN");
             assert_eq!(variable(ForgeKind::Forgejo, ci), forgejo, "{ci}");
+        }
+    }
+
+    #[test]
+    fn the_variable_to_set_fits_the_job() {
+        const GITHUB: (ForgeKind, &str) = (ForgeKind::GitHub, "https://github.com");
+        const FORGEJO: (ForgeKind, &str) = (ForgeKind::Forgejo, "https://git.example.com");
+        const GITEA: (ForgeKind, &str) = (ForgeKind::Gitea, "https://git.example.com");
+        const GITLAB: (ForgeKind, &str) = (ForgeKind::GitLab, "https://gitlab.example.com");
+        let forgejo_job = [
+            ("FORGEJO_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", FORGEJO.1),
+        ];
+        let gitea_job = [("GITEA_ACTIONS", "true"), ("GITHUB_SERVER_URL", GITEA.1)];
+        let github_job = [("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", GITHUB.1)];
+        let gitlab_job = [
+            ("GITLAB_CI", "true"),
+            ("CI_SERVER_URL", GITLAB.1),
+            ("CI_JOB_TOKEN", "job"),
+        ];
+        for (job, (kind, web_url), expected) in [
+            (&[][..], GITHUB, "GH_TOKEN"),
+            (&[], FORGEJO, "FORGEJO_TOKEN"),
+            (&[], GITEA, "GITEA_TOKEN"),
+            (&[], GITLAB, "GITLAB_TOKEN"),
+            (&github_job, GITHUB, "GITHUB_TOKEN"),
+            (&forgejo_job, FORGEJO, "FORGEJO_TOKEN"),
+            (&forgejo_job, GITHUB, "GH_TOKEN"),
+            (&gitea_job, GITEA, "GITEA_TOKEN"),
+            (&gitea_job, GITHUB, "GH_TOKEN"),
+            (&gitlab_job, GITLAB, "GITLAB_TOKEN"),
+            (&gitlab_job[..2], GITLAB, "GITLAB_TOKEN"),
+            (&gitlab_job, GITHUB, "GH_TOKEN"),
+        ] {
+            let env = |name: &str| {
+                let found = job.iter().find(|(key, _)| *key == name);
+                found.map(|(_, value)| value.to_string())
+            };
+            let forge = forge(kind, web_url, "", "o/r").unwrap();
+            assert_eq!(forge.token_variable_from(&env), Some(expected), "{job:?}");
+            // It is read there.
+            let set = [job, &[(expected, "own")]].concat();
+            let own = Some(Token::Access("own".into()));
+            assert_eq!(token(kind, web_url, &set), own, "{set:?}");
         }
     }
 

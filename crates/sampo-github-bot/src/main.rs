@@ -15,6 +15,7 @@ use axum::{
 use hmac::{Hmac, KeyInit, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use octocrab::models::issues::Comment;
+use sampo_core::check::is_release_request;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::net::SocketAddr;
@@ -344,20 +345,7 @@ fn is_sampo_action_release_pr(payload: &serde_json::Value) -> bool {
         .and_then(|r| r.as_str())
         .unwrap_or("");
 
-    // Multiple heuristics to detect release PRs created by sampo-github-action:
-
-    // 1. Check if PR body contains the signature phrase from sampo-github-action
-    if body.contains("Sampo GitHub Action") {
-        return true;
-    }
-
-    // 2. Check if branch name follows the release pattern used by sampo-github-action
-    // Default branch is "release/sampo" but can be configured
-    if head_ref.starts_with("release/") {
-        return true;
-    }
-
-    false
+    is_release_request(head_ref, body)
 }
 
 async fn find_sticky_comment(

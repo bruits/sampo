@@ -37,6 +37,10 @@ pub enum SampoError {
         source: Box<SampoError>,
     },
 
+    /// Tags or forge releases that did not land, after trying all of them.
+    #[error("Failed to finish the release:\n  - {}", .failures.join("\n  - "))]
+    ReleaseIncomplete { failures: Vec<String> },
+
     #[error("Release error: {0}")]
     Release(String),
 

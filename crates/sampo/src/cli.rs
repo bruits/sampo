@@ -1,8 +1,10 @@
+use clap::builder::NonEmptyStringValueParser;
 use clap::error::ErrorKind;
 use clap::{Arg, Args, Command, CommandFactory, Parser, Subcommand};
-use sampo_core::Bump;
+use sampo_core::{Bump, PublishExtraArgs};
 use std::ffi::{OsStr, OsString};
 use std::iter;
+use std::path::PathBuf;
 
 /// Sampo CLI – automate changelogs, versioning, and publishing
 #[derive(Debug, Parser)]
@@ -110,6 +112,9 @@ pub enum Commands {
     /// Send the binaries of released packages to the channels the configuration names
     Distribute(DistributeArgs),
 
+    /// Run a release pipeline on any CI: release PR, publish, tags, and releases
+    Ci(Box<CiArgs>),
+
     /// Manage pre-release versions for workspace packages
     Pre(PreArgs),
 
@@ -139,17 +144,23 @@ pub struct AddArgs {
 
 #[derive(Debug, Args, Default)]
 #[command(after_long_help = "\
-Examples:\n  sampo publish --dry-run -- --access restricted\n  sampo publish --cargo-args --allow-dirty -- --tag beta\n\nBehavior:\n  - Skips packages whose current version already exists on their registry, or is tagged when Sampo cannot query that registry.\n  - Creates git tags after publishing (<name>-v<version>, or v<version> with git.short_tags).\n  - Also tags packages that are not publishable, unless git.tag_unpublished leaves them out.\n\nAll arguments after `--` are forwarded to ALL underlying publish commands (separator required).\nUse --cargo-args, --npm-args, --hex-args, --pypi-args, --packagist-args, --maven-args, or --rubygems-args to forward\narguments to a specific ecosystem only, up to the next option of Sampo or `--`. To forward an option that Sampo\nalso has, attach it with `=`, and quote several arguments: --cargo-args=\"--dry-run --locked\" simulates the Cargo\npackages and publishes the others.")]
+Examples:\n  sampo publish --dry-run -- --access restricted\n  sampo publish --cargo-args=--allow-dirty -- --tag beta\n\nBehavior:\n  - Skips packages whose current version already exists on their registry, or is tagged when Sampo cannot query that registry.\n  - Creates git tags after publishing (<name>-v<version>, or v<version> with git.short_tags).\n  - Also tags packages that are not publishable, unless git.tag_unpublished leaves them out.\n\nAll arguments after `--` are forwarded to ALL underlying publish commands (separator required).\nUse --cargo-args, --npm-args, --hex-args, --pypi-args, --packagist-args, --maven-args, or --rubygems-args to forward\narguments to a specific ecosystem only, up to the next option of Sampo or `--`. To forward an option that Sampo\nalso has, attach it with `=`, and quote several arguments: --cargo-args=\"--dry-run --locked\" simulates the Cargo\npackages and publishes the others.")]
 pub struct PublishArgs {
     /// Dry-run: simulate publish without pushing artifacts
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Extra arguments forwarded only to Cargo (e.g. --cargo-args --allow-dirty)
+    #[command(flatten)]
+    pub forwarded: ForwardedArgs,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct ForwardedArgs {
+    /// Extra arguments forwarded only to Cargo (e.g. --cargo-args=--allow-dirty)
     #[arg(long, num_args = 1.., value_delimiter = ' ', allow_hyphen_values = true)]
     pub cargo_args: Option<Vec<String>>,
 
-    /// Extra arguments forwarded only to npm/pnpm/yarn/bun (e.g. --npm-args --access restricted)
+    /// Extra arguments forwarded only to npm/pnpm/yarn/bun (e.g. --npm-args="--access restricted")
     #[arg(long, num_args = 1.., value_delimiter = ' ', allow_hyphen_values = true)]
     pub npm_args: Option<Vec<String>>,
 
@@ -165,17 +176,32 @@ pub struct PublishArgs {
     #[arg(long, num_args = 1.., value_delimiter = ' ', allow_hyphen_values = true)]
     pub packagist_args: Option<Vec<String>>,
 
-    /// Extra arguments forwarded only to Maven (e.g. --maven-args -DskipTests)
+    /// Extra arguments forwarded only to Maven (e.g. --maven-args=-DskipTests)
     #[arg(long, num_args = 1.., value_delimiter = ' ', allow_hyphen_values = true)]
     pub maven_args: Option<Vec<String>>,
 
-    /// Extra arguments forwarded only to `gem push` (e.g. --rubygems-args --otp 123456)
+    /// Extra arguments forwarded only to `gem push` (e.g. --rubygems-args="--otp 123456")
     #[arg(long, num_args = 1.., value_delimiter = ' ', allow_hyphen_values = true)]
     pub rubygems_args: Option<Vec<String>>,
 
     /// Extra flags passed through to ALL underlying publish commands (must follow `--`)
     #[arg(last = true, value_name = "PUBLISH_ARG")]
     pub publish_args: Vec<String>,
+}
+
+impl ForwardedArgs {
+    pub fn to_extra_args(&self) -> PublishExtraArgs {
+        PublishExtraArgs {
+            universal: self.publish_args.clone(),
+            cargo: self.cargo_args.clone().unwrap_or_default(),
+            npm: self.npm_args.clone().unwrap_or_default(),
+            hex: self.hex_args.clone().unwrap_or_default(),
+            pypi: self.pypi_args.clone().unwrap_or_default(),
+            packagist: self.packagist_args.clone().unwrap_or_default(),
+            maven: self.maven_args.clone().unwrap_or_default(),
+            rubygems: self.rubygems_args.clone().unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Args, Default)]
@@ -196,6 +222,135 @@ pub struct DistributeArgs {
     /// Distribute the release of this tag instead of the tags at HEAD (repeatable)
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(after_long_help = "\
+Examples:\n  sampo ci auto --create-release\n  sampo ci check --require\n\nOn a CI other than GitHub Actions, Forgejo Actions, Gitea Actions, and GitLab CI, Sampo takes the forge from [forge] in .sampo/config.toml, or from the origin remote.\n\nGITHUB_TOKEN, GITLAB_TOKEN, FORGEJO_TOKEN, or GITEA_TOKEN authenticates to the forge. Sampo reads the branch from SAMPO_RELEASE_BRANCH or GITHUB_REF_NAME, then from git, then from CI_COMMIT_BRANCH on a detached commit.\n\nThe exit code is 0 when there is nothing to do. `sampo ci check` fails when a changeset is malformed, or with --require when there is none.")]
+pub struct CiArgs {
+    #[command(subcommand)]
+    pub command: CiCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CiCommands {
+    /// Open or update the release PR while changesets are pending, publish otherwise
+    Auto(CiAutoArgs),
+
+    /// Consume changesets, bump versions, and update changelogs, without a commit
+    Release(CiRunArgs),
+
+    /// Publish packages, push their tags, and create releases with --create-release
+    Publish(CiPublishCommandArgs),
+
+    /// Send the binaries of the releases at HEAD to the channels the configuration names
+    Distribute(CiDistributeArgs),
+
+    /// Check that a pull request or merge request adds a changeset, and comment on it
+    Check(CiCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct CiDistributeArgs {
+    /// Dry-run: show what each channel would receive without pushing anything
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CiCheckArgs {
+    /// Dry-run: show what the changesets would release without commenting
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Number of the pull request or merge request to read with the forge's token [default: the one of the pipeline]
+    #[arg(long, value_name = "NUMBER", visible_alias = "mr")]
+    pub pr: Option<u64>,
+
+    /// Fail when no changeset is added, except for a release PR
+    #[arg(long)]
+    pub require: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CiRunArgs {
+    /// Dry-run: show what would happen without changing, pushing, or publishing anything
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Append `released` and `published` to this file, as key=value lines [default: $GITHUB_OUTPUT, if set]
+    #[arg(long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CiAutoArgs {
+    #[command(flatten)]
+    pub run: CiRunArgs,
+
+    #[command(flatten)]
+    pub pull_request: CiPullRequestArgs,
+
+    #[command(flatten)]
+    pub publish: CiPublishArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct CiPublishCommandArgs {
+    #[command(flatten)]
+    pub run: CiRunArgs,
+
+    #[command(flatten)]
+    pub publish: CiPublishArgs,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CiPullRequestArgs {
+    /// Branch the release PR merges into [default: the current branch]
+    #[arg(long, value_name = "BRANCH", value_parser = NonEmptyStringValueParser::new())]
+    pub base_branch: Option<String>,
+
+    /// Branch of the release PR [default: release/<current branch>, or pre-release/<current branch>]
+    #[arg(long, value_name = "BRANCH", value_parser = NonEmptyStringValueParser::new())]
+    pub pr_branch: Option<String>,
+
+    /// Title of the release PR [default: Release (<current branch>), or Pre-release (<current branch>)]
+    #[arg(long, value_name = "TITLE", value_parser = NonEmptyStringValueParser::new())]
+    pub pr_title: Option<String>,
+
+    /// Branch of the PR that makes pre-releases stable [default: stabilize/<current branch>]
+    #[arg(long, value_name = "BRANCH", value_parser = NonEmptyStringValueParser::new())]
+    pub stabilize_pr_branch: Option<String>,
+
+    /// Title of the PR that makes pre-releases stable [default: Release stable (<current branch>)]
+    #[arg(long, value_name = "TITLE", value_parser = NonEmptyStringValueParser::new())]
+    pub stabilize_pr_title: Option<String>,
+
+    /// Commit to PRs through GitHub's API, which signs the commits (GitHub only)
+    #[arg(long)]
+    pub commit_via_api: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CiPublishArgs {
+    /// Create a release on the forge for each new tag, or only for these packages (comma-separated)
+    #[arg(long, value_name = "PACKAGES", num_args = 0..=1, default_missing_value = "true")]
+    pub create_release: Option<String>,
+
+    /// Files to attach to the releases, as paths or globs (`dist/*.zip => app.zip` renames a file)
+    #[arg(long, value_name = "PATHS", num_args = 1.., requires = "create_release")]
+    pub release_assets: Vec<String>,
+
+    /// Open a discussion for each new release, or only for these packages (GitHub only)
+    #[arg(long, value_name = "PACKAGES", num_args = 0..=1, default_missing_value = "true", requires = "create_release")]
+    pub open_discussion: Option<String>,
+
+    /// Slug of the category of the discussions [default: announcements]
+    #[arg(long, value_name = "SLUG", requires = "open_discussion", value_parser = NonEmptyStringValueParser::new())]
+    pub discussion_category: Option<String>,
+
+    #[command(flatten)]
+    pub forwarded: ForwardedArgs,
 }
 
 #[derive(Debug, Args, Default)]
@@ -407,7 +562,10 @@ mod tests {
         match cli.command {
             Commands::Publish(args) => {
                 assert!(args.dry_run);
-                assert_eq!(args.publish_args, vec!["--allow-dirty", "--no-verify"]);
+                assert_eq!(
+                    args.forwarded.publish_args,
+                    vec!["--allow-dirty", "--no-verify"]
+                );
             }
             _ => panic!("wrong variant"),
         }
@@ -469,7 +627,10 @@ mod tests {
     #[test]
     fn parses_publish_cargo_args_with_hyphen_values() {
         let args = publish_args(&["--cargo-args", "--allow-dirty", "--jobs", "2"]);
-        assert_eq!(args.cargo_args.unwrap(), ["--allow-dirty", "--jobs", "2"]);
+        assert_eq!(
+            args.forwarded.cargo_args.unwrap(),
+            ["--allow-dirty", "--jobs", "2"]
+        );
     }
 
     #[test]
@@ -485,12 +646,12 @@ mod tests {
             "--dry-run",
         ]);
         assert!(args.dry_run);
-        assert_eq!(args.cargo_args.unwrap(), ["--allow-dirty"]);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--allow-dirty"]);
         assert_eq!(
-            args.npm_args.unwrap(),
+            args.forwarded.npm_args.unwrap(),
             ["--access", "restricted", "--tag", "next"]
         );
-        assert_eq!(args.pypi_args.unwrap(), ["--skip-existing"]);
+        assert_eq!(args.forwarded.pypi_args.unwrap(), ["--skip-existing"]);
 
         for help in ["-h", "--help"] {
             let error =
@@ -503,16 +664,16 @@ mod tests {
     fn forwarded_values_end_at_the_separator() {
         let args = publish_args(&["--cargo-args", "--allow-dirty", "--", "--tag", "--dry-run"]);
         assert!(!args.dry_run);
-        assert_eq!(args.cargo_args.unwrap(), ["--allow-dirty"]);
-        assert_eq!(args.publish_args, ["--tag", "--dry-run"]);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--allow-dirty"]);
+        assert_eq!(args.forwarded.publish_args, ["--tag", "--dry-run"]);
     }
 
     #[test]
     fn an_attached_value_is_forwarded_even_when_sampo_has_the_option() {
         let args = publish_args(&["--cargo-args=--dry-run", "--npm-args=--tag next"]);
         assert!(!args.dry_run);
-        assert_eq!(args.cargo_args.unwrap(), ["--dry-run"]);
-        assert_eq!(args.npm_args.unwrap(), ["--tag", "next"]);
+        assert_eq!(args.forwarded.cargo_args.unwrap(), ["--dry-run"]);
+        assert_eq!(args.forwarded.npm_args.unwrap(), ["--tag", "next"]);
     }
 
     #[test]
@@ -541,9 +702,12 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Publish(args) => {
-                assert_eq!(args.cargo_args, Some(vec!["--allow-dirty".to_string()]));
-                assert_eq!(args.npm_args, Some(vec!["--access".to_string()]));
-                assert_eq!(args.publish_args, vec!["--tag", "beta"]);
+                assert_eq!(
+                    args.forwarded.cargo_args,
+                    Some(vec!["--allow-dirty".to_string()])
+                );
+                assert_eq!(args.forwarded.npm_args, Some(vec!["--access".to_string()]));
+                assert_eq!(args.forwarded.publish_args, vec!["--tag", "beta"]);
             }
             _ => panic!("wrong variant"),
         }
@@ -565,16 +729,28 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Publish(args) => {
-                assert_eq!(args.cargo_args, Some(vec!["--allow-dirty".to_string()]));
-                assert_eq!(args.npm_args, Some(vec!["--access".to_string()]));
-                assert_eq!(args.hex_args, Some(vec!["--replace".to_string()]));
-                assert_eq!(args.pypi_args, Some(vec!["--skip-existing".to_string()]));
                 assert_eq!(
-                    args.packagist_args,
+                    args.forwarded.cargo_args,
+                    Some(vec!["--allow-dirty".to_string()])
+                );
+                assert_eq!(args.forwarded.npm_args, Some(vec!["--access".to_string()]));
+                assert_eq!(args.forwarded.hex_args, Some(vec!["--replace".to_string()]));
+                assert_eq!(
+                    args.forwarded.pypi_args,
+                    Some(vec!["--skip-existing".to_string()])
+                );
+                assert_eq!(
+                    args.forwarded.packagist_args,
                     Some(vec!["--no-interaction".to_string()])
                 );
-                assert_eq!(args.maven_args, Some(vec!["-DskipTests".to_string()]));
-                assert_eq!(args.rubygems_args, Some(vec!["--key=ci".to_string()]));
+                assert_eq!(
+                    args.forwarded.maven_args,
+                    Some(vec!["-DskipTests".to_string()])
+                );
+                assert_eq!(
+                    args.forwarded.rubygems_args,
+                    Some(vec!["--key=ci".to_string()])
+                );
             }
             _ => panic!("wrong variant"),
         }
