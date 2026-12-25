@@ -25,6 +25,13 @@ const KINDS: [ForgeKind; 4] = [
     ForgeKind::Gitea,
 ];
 
+/// The calls of `forge` that are not reads.
+fn writes(forge: &StandIn) -> Vec<String> {
+    let mut calls = forge.calls();
+    calls.retain(|call| !call.starts_with("GET "));
+    calls
+}
+
 fn sha256(contents: &str) -> String {
     Sha256::digest(contents)
         .iter()
@@ -828,9 +835,46 @@ fn a_refused_pull_request_is_an_error_that_updates_no_other() {
                 error.contains("failed to open the pull request") && error.contains(wording),
                 "{error}"
             );
-            let calls = forge.calls();
-            assert_eq!(calls[2..], ["POST /repos/owner/repo/pulls"], "{calls:?}");
+            assert_eq!(writes(&forge), ["POST /repos/owner/repo/pulls"]);
         }
+    }
+}
+
+#[test]
+fn a_pull_request_opened_since_the_lookup_is_updated() {
+    for kind in REST {
+        let forge = StandIn::serve_writes({
+            let is_open = Mutex::new(false);
+            move |_, request, _| match request {
+                r if r.starts_with("GET ") && r.ends_with("&page=1") => {
+                    let own = pull(2, "release/main", "main", "owner/repo");
+                    let own = is_open.lock().unwrap().then_some(own);
+                    ok(format!("[{}]", own.unwrap_or_else(other_pulls)))
+                }
+                r if r.starts_with("GET ") => ok("[]"),
+                "POST /repos/owner/repo/pulls" => {
+                    *is_open.lock().unwrap() = true;
+                    duplicate_pull(kind)
+                }
+                "PATCH /repos/owner/repo/pulls/2" => {
+                    ok(pull(2, "release/main", "main", "owner/repo"))
+                }
+                _ => not_found(),
+            }
+        });
+        let change = forge
+            .client(kind, "owner/repo")
+            .ensure_change_request("release/main", "main", "title", "body")
+            .unwrap();
+        assert!(!change.created);
+        assert_eq!(change.url, "https://example.com/pulls/2");
+        assert_eq!(
+            writes(&forge),
+            [
+                "POST /repos/owner/repo/pulls",
+                "PATCH /repos/owner/repo/pulls/2"
+            ]
+        );
     }
 }
 
@@ -1902,7 +1946,50 @@ fn a_refused_release_is_reported_as_it_is() {
             .unwrap_err()
             .to_string();
         assert!(error.contains(wording), "{error}");
-        assert_eq!(forge.calls().last().unwrap(), CREATE);
+        assert_eq!(writes(&forge), [CREATE]);
+    }
+}
+
+#[test]
+fn a_release_created_since_the_lookup_is_completed() {
+    for kind in REST {
+        let forge = StandIn::serve_writes({
+            let exists = Mutex::new(false);
+            move |url, request, _| match request {
+                BY_TAG if *exists.lock().unwrap() => ok(release_answer(
+                    kind,
+                    url,
+                    false,
+                    &[("a.tar.gz", "uploaded")],
+                )),
+                LATEST => ok("[]"),
+                CREATE => {
+                    *exists.lock().unwrap() = true;
+                    match kind {
+                        ForgeKind::GitHub => (
+                            "422 Unprocessable Entity",
+                            r#"{"errors":[{"code":"already_exists"}]}"#.into(),
+                        ),
+                        ForgeKind::Gitea => (
+                            "409 Conflict",
+                            r#"{"message":"Release is has no Tag"}"#.into(),
+                        ),
+                        _ => ("409 Conflict", r#"{"message":"Release has no Tag"}"#.into()),
+                    }
+                }
+                r if r == upload(kind, "b.tar.gz") => ("201 Created", "{}".into()),
+                _ => not_found(),
+            }
+        });
+        let files = files(&["a.tar.gz", "b.tar.gz"]);
+        let outcome = ensure_release(&forge.client(kind, "owner/repo"), &files.assets);
+
+        assert_eq!(outcome.state, ReleaseState::AlreadyPublished);
+        assert_eq!(outcome.added, ["b.tar.gz"]);
+        assert!(outcome.failed.is_empty());
+        let mut expected = lookup(kind);
+        expected.extend([CREATE.into(), BY_TAG.into(), upload(kind, "b.tar.gz")]);
+        assert_eq!(forge.calls(), expected, "{kind}");
     }
 }
 

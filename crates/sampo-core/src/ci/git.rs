@@ -292,6 +292,8 @@ impl<'a> Checkout<'a> {
             .args(["credential", "fill"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
+            // Without it, Git Credential Manager may open a window.
+            .env("GCM_INTERACTIVE", "never")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

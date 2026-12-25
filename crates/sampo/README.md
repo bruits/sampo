@@ -183,7 +183,7 @@ The token of the forge comes from the same [variable](#forge-section) as for the
 
 Git pushes with the credentials the checkout left, or with the token when there are none. In GitLab CI, `GITLAB_TOKEN` replaces the job token of the checkout. Commits keep the Git identity of the job. Without one, their author is `github-actions[bot]` on GitHub, and `Sampo` elsewhere.
 
-Sampo reads the branch from `SAMPO_RELEASE_BRANCH`, `GITHUB_REF_NAME`, or `CI_COMMIT_BRANCH`, then asks git.
+Sampo reads the branch from `SAMPO_RELEASE_BRANCH` or `GITHUB_REF_NAME`, then asks git. On a detached commit, it reads `CI_COMMIT_BRANCH`.
 
 `--output <file>` appends two `key=value` lines to a file, for the steps that follow: `released` is `true` when a release PR was prepared or `sampo ci release` ran, and `published` when a tag or a release was published. Without it, they go to the file `GITHUB_OUTPUT` names, if any.
 
@@ -414,6 +414,8 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 | GitLab  | `GITLAB_TOKEN`               | Nothing to set, Sampo falls back to the job's `CI_JOB_TOKEN` |
 | Forgejo | `FORGEJO_TOKEN`              | Nothing to set, the runner exports it                        |
 | Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
+
+Sampo picks the variable by the kind of forge alone, so it must hold a token of the instance that hosts the repository.
 
 > [!NOTE]
 > The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot do this for another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
