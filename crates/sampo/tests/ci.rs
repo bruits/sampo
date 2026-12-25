@@ -317,14 +317,26 @@ fn a_push_authenticates_with_the_token() {
     let store = ws.file_path("credentials");
     let helper = format!("store --file={}", store.display());
     git(ws.path(), &["config", "credential.helper", &helper]);
+    // Git Credential Manager opens a window unless it is told not to. This helper writes down
+    // what it is told when Sampo asks git for the credentials it has.
+    let runner = Runner::new();
+    let asked = runner.home.path().join("asked");
+    let records = format!(
+        "!f() {{ test \"$1\" = get && echo \"$GCM_INTERACTIVE\" >> '{}'; }}; f",
+        asked.display()
+    );
+    git(
+        ws.path(),
+        &["config", "--add", "credential.helper", &records],
+    );
     // Git cannot commit with a name alone.
     git(ws.path(), &["config", "--unset", "user.email"]);
 
-    let runner = Runner::new();
     let env = [("CI_COMMIT_BRANCH", "main"), ("FORGEJO_TOKEN", "s3cret")];
     let output = runner.run(&ws, &["publish"], &env);
 
     assert_success(&output);
+    assert_eq!(fs::read_to_string(&asked).unwrap(), "never\n");
     assert_eq!(server.refs("refs/tags"), "foo-v0.1.0");
     let config = ws.read_file(".git/config");
     assert!(config.contains("name = Sampo\n"), "{config}");
