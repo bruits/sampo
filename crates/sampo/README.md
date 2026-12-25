@@ -415,6 +415,8 @@ To look up commit authors and read releases, Sampo takes the token of the forge 
 | Forgejo | `FORGEJO_TOKEN`              | Nothing to set, the runner exports it                        |
 | Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
 
+Sampo picks the variable by the kind of forge alone, so it must hold a token of the instance that hosts the repository.
+
 > [!NOTE]
 > The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot do this for another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
 >
