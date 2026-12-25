@@ -648,6 +648,31 @@ async fn a_comment_github_would_refuse_is_cut() {
     assert!(comment.ends_with(&format!("{end}{}", approved_at("c0ffee"))));
 }
 
+/// The App is public, so a pull request of the repository is trusted no more than a fork's.
+#[tokio::test]
+async fn changesets_past_the_limit_are_not_read() {
+    let paths: Vec<&str> = (0..101)
+        .map(|n| &*String::leak(format!(".sampo/changesets/c{n:03}.md")))
+        .collect();
+    for from_fork in [false, true] {
+        let pull = Pull {
+            added: paths.iter().map(|path| (*path, VALID.1)).collect(),
+            from_fork,
+            ..Pull::default()
+        };
+        let (writes, calls) = written(pull, "opened").await;
+        assert_eq!(writes[0], approve());
+        let issue = "- `.sampo/changesets/`: too many changesets, or too much text in them. Not counted: 1. Shorten them, or split the PR\n";
+        let comment: Value = serde_json::from_str(&writes[1].1).unwrap();
+        let comment = comment["body"].as_str().unwrap();
+        assert!(comment.contains(issue), "{comment}");
+        let read = calls
+            .iter()
+            .filter(|call| call.starts_with("GET contents/"));
+        assert_eq!(read.count(), 100);
+    }
+}
+
 /// A fork can name its branch as it likes, and copy the text of a release PR.
 #[tokio::test]
 async fn a_fork_opens_no_release_pull_request() {

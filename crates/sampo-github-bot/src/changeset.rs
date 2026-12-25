@@ -6,9 +6,9 @@ use serde_json::json;
 const COMMENT_MARKER: &str = "<!-- sampo-bot:changeset-check -->";
 const DISMISSAL: &str = "Dismissed by Sampo GitHub Bot: changeset removed from PR.";
 
-/// Anyone can open a pull request from a fork, and each changeset costs a request and stays in memory
-/// until the end of the check.
-const LIMIT_FROM_FORK: ReadLimit = ReadLimit {
+/// Anyone can open a pull request from a fork, or install the bot on a repository of their own. Each
+/// changeset costs a request and stays in memory until the end of the check.
+const LIMIT: ReadLimit = ReadLimit {
     files: 100,
     bytes: 64 * 1024,
 };
@@ -37,12 +37,7 @@ pub fn check(client: &ForgeClient, number: u64) -> Result<Outcome, Failure> {
     let details = client
         .change_request(number)
         .map_err(failed("failed to read the pull request"))?;
-    let limit = if details.from_fork {
-        LIMIT_FROM_FORK
-    } else {
-        ReadLimit::NONE
-    };
-    let Some(changesets) = added_changesets(client, number, &details, CHANGESETS_DIR, limit)
+    let Some(changesets) = added_changesets(client, number, &details, CHANGESETS_DIR, LIMIT)
         .map_err(failed("failed to evaluate changesets"))?
     else {
         return Ok(Outcome::Release);
