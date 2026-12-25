@@ -230,26 +230,45 @@ pub(super) fn ensure_pull_request(
 ) -> Result<ChangeRequest> {
     // The forges disagree on the status and the wording of a duplicate, so the open pull request
     // is looked for first.
-    let existing = open_pull_request(client, head, base)?;
-    let pull: PullRequestPage = match &existing {
-        Some(number) => write_pull_request(
-            client,
-            Method::PATCH,
-            repository_url(client, &["pulls", &number.to_string()])?,
-            &json!({ "title": title, "body": body }),
-            "update the pull request",
-        )?,
-        None => write_pull_request(
-            client,
-            Method::POST,
-            repository_url(client, &["pulls"])?,
-            &json!({ "title": title, "body": body, "head": head, "base": base }),
-            "open the pull request",
-        )?,
-    };
+    if let Some(number) = open_pull_request(client, head, base)? {
+        return update_pull_request(client, number, title, body);
+    }
+    let opened = write_pull_request(
+        client,
+        Method::POST,
+        repository_url(client, &["pulls"])?,
+        &json!({ "title": title, "body": body, "head": head, "base": base }),
+        "open the pull request",
+    );
+    match opened {
+        Ok(pull) => Ok(ChangeRequest {
+            url: pull.html_url,
+            created: true,
+        }),
+        // Another run may have opened it since the lookup.
+        Err(refusal) => match open_pull_request(client, head, base) {
+            Ok(Some(number)) => update_pull_request(client, number, title, body),
+            _ => Err(refusal),
+        },
+    }
+}
+
+fn update_pull_request(
+    client: &ForgeClient,
+    number: u64,
+    title: &str,
+    body: &str,
+) -> Result<ChangeRequest> {
+    let pull = write_pull_request(
+        client,
+        Method::PATCH,
+        repository_url(client, &["pulls", &number.to_string()])?,
+        &json!({ "title": title, "body": body }),
+        "update the pull request",
+    )?;
     Ok(ChangeRequest {
         url: pull.html_url,
-        created: existing.is_none(),
+        created: false,
     })
 }
 
@@ -326,7 +345,7 @@ pub(super) fn ensure_release(
             // A published release takes no more assets once immutable releases are on, so a
             // release with assets stays a draft until they are all uploaded.
             let draft = !request.assets.is_empty();
-            let release = client.write(
+            let created = client.write(
                 Method::POST,
                 repository_url(client, &["releases"])?,
                 &json!({
@@ -337,15 +356,22 @@ pub(super) fn ensure_release(
                     "prerelease": request.prerelease,
                 }),
                 "create the release",
-            )?;
-            if !draft {
-                return Ok(ReleaseOutcome {
-                    state: ReleaseState::Published,
-                    added: Vec::new(),
-                    failed: Vec::new(),
-                });
+            );
+            match created {
+                Ok(_) if !draft => {
+                    return Ok(ReleaseOutcome {
+                        state: ReleaseState::Published,
+                        added: Vec::new(),
+                        failed: Vec::new(),
+                    });
+                }
+                Ok(release) => release,
+                // Another run may have created it since the lookup.
+                Err(refusal) => match find_release(client, request.tag) {
+                    Ok(Some(release)) => release,
+                    _ => return Err(refusal),
+                },
             }
-            release
         }
     };
 
