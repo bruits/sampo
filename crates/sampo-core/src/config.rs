@@ -1,4 +1,5 @@
 use crate::errors::SampoError;
+use crate::forge::{ForgeKind, is_repository_path, normalize_url};
 use crate::tag_template::TagTemplate;
 use crate::types::PackageKind;
 use std::collections::BTreeSet;
@@ -64,13 +65,24 @@ impl PackageSelection {
     }
 }
 
-/// One `[[distribute.<channel>]]` table, whose errors name its place in the file.
-struct DistributeEntry<'a> {
+/// A table of the file, whose errors name its place there.
+struct ConfigTable<'a> {
     table: &'a toml::value::Table,
     context: String,
 }
 
-impl DistributeEntry<'_> {
+impl ConfigTable<'_> {
+    fn expect_keys(&self, keys: &[&str]) -> Result<(), SampoError> {
+        match self.table.keys().find(|key| !keys.contains(&key.as_str())) {
+            None => Ok(()),
+            Some(unknown) => Err(SampoError::Config(format!(
+                "{}: unknown key '{unknown}' (expected one of: {})",
+                self.context,
+                keys.join(", ")
+            ))),
+        }
+    }
+
     fn string(&self, key: &str) -> Result<Option<String>, SampoError> {
         match self.table.get(key) {
             None => Ok(None),
@@ -115,7 +127,7 @@ trait DistributeChannel: Sized {
     const NAME: &'static str;
     const KEYS: &'static [&'static str];
 
-    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError>;
+    fn parse(entry: &ConfigTable) -> Result<Self, SampoError>;
 
     fn entries(distribute: &toml::value::Table) -> Result<Vec<Self>, SampoError> {
         let name = Self::NAME;
@@ -138,14 +150,9 @@ trait DistributeChannel: Sized {
                         "{context} must be a table, as [[distribute.{name}]]"
                     ))
                 })?;
-                if let Some(unknown) = table.keys().find(|key| !Self::KEYS.contains(&key.as_str()))
-                {
-                    return Err(SampoError::Config(format!(
-                        "{context}: unknown key '{unknown}' (expected one of: {})",
-                        Self::KEYS.join(", ")
-                    )));
-                }
-                Self::parse(&DistributeEntry { table, context })
+                let entry = ConfigTable { table, context };
+                entry.expect_keys(Self::KEYS)?;
+                Self::parse(&entry)
             })
             .collect()
     }
@@ -155,7 +162,7 @@ trait DistributeChannel: Sized {
 pub struct HomebrewTap {
     /// May be left out in a workspace of one package.
     pub package: Option<String>,
-    /// `owner/repo` on GitHub, or any git URL.
+    /// `owner/repo` on the forge of the repository, or any git URL.
     pub tap: String,
     /// Formula name, the package name by default.
     pub name: Option<String>,
@@ -178,7 +185,7 @@ impl DistributeChannel for HomebrewTap {
         "binaries",
     ];
 
-    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+    fn parse(entry: &ConfigTable) -> Result<Self, SampoError> {
         Ok(Self {
             package: entry.string("package")?,
             tap: entry.required("tap")?,
@@ -218,7 +225,7 @@ impl DistributeChannel for AurPackage {
         "binaries",
     ];
 
-    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+    fn parse(entry: &ConfigTable) -> Result<Self, SampoError> {
         Ok(Self {
             package: entry.string("package")?,
             name: entry.string("name")?,
@@ -246,7 +253,7 @@ impl DistributeChannel for S3Bucket {
     const NAME: &'static str = "s3";
     const KEYS: &'static [&'static str] = &["package", "bucket", "prefix", "endpoint"];
 
-    fn parse(entry: &DistributeEntry) -> Result<Self, SampoError> {
+    fn parse(entry: &ConfigTable) -> Result<Self, SampoError> {
         Ok(Self {
             package: entry.string("package")?,
             bucket: entry.required("bucket")?,
@@ -280,12 +287,93 @@ fn parse_distribute(value: Option<&toml::Value>) -> Result<DistributeChannels, S
     ))
 }
 
+/// The `[forge]` section, for what neither the CI nor the `origin` remote says.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForgeConfig {
+    /// Always set when `url` is.
+    pub kind: Option<ForgeKind>,
+    /// Web address of the instance, without a trailing slash.
+    pub url: Option<String>,
+    /// `owner/repo`, or a GitLab path such as `group/subgroup/project`.
+    pub repository: Option<String>,
+}
+
+impl ForgeConfig {
+    fn parse(value: Option<&toml::Value>) -> Result<Self, SampoError> {
+        let Some(value) = value else {
+            return Ok(Self::default());
+        };
+        let invalid = |reason: String| SampoError::Config(format!("forge: {reason}"));
+        let section = ConfigTable {
+            table: value
+                .as_table()
+                .ok_or_else(|| SampoError::Config("forge must be a table".into()))?,
+            context: "forge".into(),
+        };
+        section.expect_keys(&["kind", "url", "repository"])?;
+
+        let mut kind = section
+            .string("kind")?
+            .map(|kind| kind.parse::<ForgeKind>().map_err(invalid))
+            .transpose()?;
+
+        let url = section
+            .string("url")?
+            .map(|url| {
+                normalize_url(&url).ok_or_else(|| {
+                    invalid(format!(
+                        "url '{url}' is not the web address of an instance, such as https://git.example.com"
+                    ))
+                })
+            })
+            .transpose()?;
+        if let Some(url) = &url {
+            match (ForgeKind::of_public_url(url), kind) {
+                (Some((_, address)), _) if address != *url => {
+                    return Err(invalid(format!("url '{url}' must be {address}")));
+                }
+                (Some((public, _)), Some(named)) if public != named => {
+                    return Err(invalid(format!(
+                        "{url} runs {public}, and kind says {named}"
+                    )));
+                }
+                (Some((public, _)), _) => kind = Some(public),
+                (None, Some(_)) => {}
+                (None, None) => {
+                    return Err(invalid(format!(
+                        "url '{url}' needs a kind (one of: {})",
+                        ForgeKind::NAMES
+                    )));
+                }
+            }
+        }
+
+        let repository = section.string("repository")?;
+        if let Some(repository) = &repository
+            && !is_repository_path(repository)
+        {
+            return Err(invalid(format!(
+                "repository '{repository}' is not a path on the forge, such as owner/repo"
+            )));
+        }
+
+        Ok(Self {
+            kind,
+            url,
+            repository,
+        })
+    }
+}
+
 /// Configuration for Sampo
 #[derive(Debug, Clone)]
 pub struct Config {
     #[allow(dead_code)]
     pub version: u64,
+    /// `[github] repository`, deprecated: `forge` names every forge.
     pub github_repository: Option<String>,
+    /// Empty when `github_repository` is set.
+    pub forge: ForgeConfig,
     pub changelog_show_commit_hash: bool,
     pub changelog_show_acknowledgments: bool,
     pub changelog_exclude_acknowledgments: Vec<String>,
@@ -324,6 +412,7 @@ impl Default for Config {
         Self {
             version: 1,
             github_repository: None,
+            forge: ForgeConfig::default(),
             changelog_show_commit_hash: true,
             changelog_show_acknowledgments: true,
             changelog_exclude_acknowledgments: Vec::new(),
@@ -385,6 +474,13 @@ impl Config {
             .and_then(|t| t.get("repository"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
+
+        let forge = ForgeConfig::parse(value.get("forge"))?;
+        if github_repository.is_some() && forge != ForgeConfig::default() {
+            return Err(SampoError::Config(
+                "[github] repository and [forge] are both set: remove the [github] section".into(),
+            ));
+        }
 
         let changelog_table = value.get("changelog").and_then(|v| v.as_table());
 
@@ -558,6 +654,7 @@ impl Config {
         Ok(Self {
             version,
             github_repository,
+            forge,
             changelog_show_commit_hash,
             changelog_show_acknowledgments,
             changelog_exclude_acknowledgments,
@@ -694,6 +791,7 @@ mod tests {
         let config = Config::load(temp.path()).unwrap();
         assert_eq!(config.version, 1);
         assert!(config.github_repository.is_none());
+        assert_eq!(config.forge, ForgeConfig::default());
         assert!(config.changelog_show_commit_hash);
         assert!(config.changelog_show_acknowledgments);
         assert!(config.changelog_exclude_acknowledgments.is_empty());
@@ -792,6 +890,123 @@ mod tests {
 
         let config = Config::load(temp.path()).unwrap();
         assert_eq!(config.github_repository.as_deref(), Some("owner/repo"));
+    }
+
+    fn load_forge_config(text: &str) -> Result<Config, SampoError> {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        fs::write(temp.path().join(".sampo/config.toml"), text).unwrap();
+        Config::load(temp.path())
+    }
+
+    #[test]
+    fn reads_the_forge_section() {
+        let read = |kind, url: Option<&str>, repository: Option<&str>| ForgeConfig {
+            kind,
+            url: url.map(str::to_string),
+            repository: repository.map(str::to_string),
+        };
+        for (text, expected) in [
+            ("[forge]\n", ForgeConfig::default()),
+            (
+                "[forge]\nkind = \"gitlab\"\nrepository = \"group/subgroup/project\"\n",
+                read(
+                    Some(ForgeKind::GitLab),
+                    None,
+                    Some("group/subgroup/project"),
+                ),
+            ),
+            (
+                "[forge]\nkind = \"forgejo\"\nurl = \"HTTPS://Git.Example.com:443/\"\n",
+                read(
+                    Some(ForgeKind::Forgejo),
+                    Some("https://git.example.com"),
+                    None,
+                ),
+            ),
+            (
+                "[forge]\nkind = \"gitlab\"\nurl = \"https://example.com/gitlab/\"\n",
+                read(
+                    Some(ForgeKind::GitLab),
+                    Some("https://example.com/gitlab"),
+                    None,
+                ),
+            ),
+            (
+                "[forge]\nkind = \"gitea\"\nurl = \"http://localhost:3000\"\n",
+                read(Some(ForgeKind::Gitea), Some("http://localhost:3000"), None),
+            ),
+            (
+                "[forge]\nurl = \"https://codeberg.org\"\n",
+                read(Some(ForgeKind::Forgejo), Some("https://codeberg.org"), None),
+            ),
+            // `sampo init` left an empty `[github]` behind until 0.29.
+            (
+                "[github]\n[forge]\nkind = \"gitea\"\n",
+                read(Some(ForgeKind::Gitea), None, None),
+            ),
+        ] {
+            assert_eq!(load_forge_config(text).unwrap().forge, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_invalid_forge_section() {
+        for (text, reason) in [
+            ("forge = \"gitlab\"\n", "forge must be a table"),
+            (
+                "[forge]\nkind = \"bitbucket\"\n",
+                "github, gitlab, forgejo, gitea",
+            ),
+            ("[forge]\nkind = 1\n", "kind must be a non-empty string"),
+            ("[forge]\nrepo = \"o/r\"\n", "unknown key 'repo'"),
+            (
+                "[forge]\nurl = \"https://git.example.com\"\n",
+                "needs a kind",
+            ),
+            (
+                "[forge]\nkind = \"gitea\"\nurl = \"https://codeberg.org\"\n",
+                "runs Forgejo, and kind says Gitea",
+            ),
+            (
+                "[forge]\nurl = \"http://github.com\"\n",
+                "must be https://github.com",
+            ),
+            (
+                "[forge]\nurl = \"https://gitlab.com/group/project\"\n",
+                "must be https://gitlab.com",
+            ),
+            (
+                "[forge]\nrepository = \"https://codeberg.org/owner/repo\"\n",
+                "not a path on the forge",
+            ),
+            (
+                "[forge]\nrepository = \"repo\"\n",
+                "not a path on the forge",
+            ),
+            (
+                "[forge]\nkind = \"github\"\n[github]\nrepository = \"o/r\"\n",
+                "remove the [github] section",
+            ),
+        ] {
+            let error = load_forge_config(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text} gave: {error}");
+        }
+        for url in [
+            "git.example.com",
+            "ssh://git@git.example.com",
+            "https://user:secret@git.example.com",
+            "https://git.example.com/?tab=1",
+        ] {
+            let error =
+                load_forge_config(&format!("[forge]\nkind = \"forgejo\"\nurl = \"{url}\"\n"))
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                error.contains("is not the web address"),
+                "{url} gave: {error}"
+            );
+        }
     }
 
     #[test]

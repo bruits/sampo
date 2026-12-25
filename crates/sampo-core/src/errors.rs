@@ -22,8 +22,9 @@ pub enum SampoError {
     #[error("Git error: {0}")]
     Git(String),
 
-    #[error("GitHub error: {0}")]
-    GitHub(String),
+    /// A forge's API refused or failed a request.
+    #[error("Forge error: {0}")]
+    Forge(String),
 
     #[error("Publish error: {0}")]
     Publish(String),

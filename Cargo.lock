@@ -2170,6 +2170,7 @@ dependencies = [
 name = "sampo-core"
 version = "0.24.0"
 dependencies = [
+ "base64 0.22.1",
  "cargo_metadata",
  "changesets",
  "chrono",
@@ -2185,7 +2186,6 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "thiserror",
- "tokio",
  "toml",
  "toml_edit",
  "tree-sitter",
@@ -2199,14 +2199,10 @@ dependencies = [
 name = "sampo-github-action"
 version = "0.25.1"
 dependencies = [
- "base64 0.22.1",
  "glob",
- "reqwest",
  "rustc-hash",
  "sampo-core",
  "semver",
- "serde",
- "serde_json",
  "tempfile",
  "thiserror",
 ]

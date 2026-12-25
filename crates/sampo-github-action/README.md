@@ -1,6 +1,6 @@
 # Sampo's GitHub Action
 
-GitHub Action to run Sampo (release and/or publish) in GitHub Actions.
+GitHub Action to run Sampo (release and/or publish) in GitHub, Forgejo, and Gitea Actions.
 
 Not sure what Sampo is? Don't know where to start? Check out Sampo's [documentation](https://github.com/bruits/sampo/blob/main/crates/sampo/README.md).
 
@@ -111,6 +111,34 @@ With a [`[distribute]` section](https://github.com/bruits/sampo/blob/main/crates
 
 If another step or job creates the GitHub Releases, run the action again after it with `command: distribute`, on a checkout that has its tags (`fetch-depth: 0` or `fetch-tags: true`).
 
+### On Forgejo and Gitea Actions
+
+The action also runs on Forgejo (e.g. Codeberg) and Gitea, where it opens release PRs and creates releases on the instance the job runs on. Refer to it by its full URL:
+
+```yaml
+name: Release & Publish
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: https://github.com/bruits/sampo/crates/sampo-github-action@main
+        with:
+          create-github-release: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # The job's token (Forgejo's runner already sets it)
+```
+
+Forgejo's runner always gives the action the job's token, in place of any `GITHUB_TOKEN` set in `env`. To use another token, for instance to open the release PR of a private repository or read its release assets, pass it as `github-token`.
+
+The inputs named after GitHub, such as `create-github-release` and `github-token`, apply to the instance. Two inputs need GitHub: `open-discussion` is ignored with a warning, and `commit-via-api` stops the run before it changes anything.
+
 ### Using outputs to conditionally run steps
 
 The action exposes two outputs:
@@ -158,7 +186,7 @@ The action supports the following inputs:
 - `stabilize-pr-branch`: working branch used for the stabilize PR that `auto` prepares (defaults to `stabilize/<current-branch>` with `/` replaced by `-`).
 - `stabilize-pr-title`: title of the stabilize PR that `auto` prepares (defaults to `Release stable (<current-branch>)`).
 - `create-github-release`: create GitHub Releases for new tags. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `my-app`).
-- `open-discussion`: create a GitHub Discussion for released packages. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `sampo,sampo-github-action`). Only applies to the releases `create-github-release` creates.
+- `open-discussion`: create a GitHub Discussion for released packages. Accepts `true` (all packages), `false` (none, default), or a comma-separated list of package names to filter (e.g., `sampo,sampo-github-action`). Only applies to the releases `create-github-release` creates. Not available on Forgejo or Gitea.
 - `discussion-category`: preferred Discussions category slug when creating releases.
 - `release-assets`: comma or newline separated list of paths or glob patterns for pre-built artifacts to upload when creating GitHub releases. Use `=>` to rename matches (e.g. `dist/*.zip => my-tool.zip`). Placeholders `{{tag}}`, `{{crate}}`, and `{{version}}` are available.
 - `github-token`: GitHub token to create/update PRs (defaults to `GITHUB_TOKEN` env).
@@ -167,6 +195,6 @@ The action supports the following inputs:
 
 ## Development
 
-The composite action in `action.yml` runs this crate's binary, which shells out to git and calls the GitHub API, so it needs credentials and a clean git workspace. Integration tests simulate a repository in temporary directories, but a full run expects GitHub Actions (its `GITHUB_TOKEN`, a checked-out repository, and sometimes `cargo-binstall`). Testing a change often means pushing a branch to a test repository and watching a real workflow run, and help to make this easier is welcome.
+The composite action in `action.yml` runs this crate's binary, which shells out to git and calls the API of the repository's forge, so it needs credentials and a clean git workspace. Integration tests simulate a repository in temporary directories, but a full run expects GitHub Actions (its `GITHUB_TOKEN`, a checked-out repository, and sometimes `cargo-binstall`). Testing a change often means pushing a branch to a test repository and watching a real workflow run, and help to make this easier is welcome.
 
 Refer to [CONTRIBUTING.md](https://github.com/bruits/sampo/blob/main/CONTRIBUTING.md#getting-started) for development setup and workflow details.

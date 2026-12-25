@@ -50,7 +50,12 @@ impl Channel for Tap<'_> {
     }
 
     fn feed(&self, delivery: &Delivery) -> Result<(bool, String)> {
-        let archives = platform::archives(&delivery.release.assets, &self.package.name, None)?;
+        let archives = platform::archives(
+            &delivery.release.assets,
+            &self.package.name,
+            None,
+            delivery.downloads,
+        )?;
         if archives.is_empty() {
             return Err(SampoError::Distribute(format!(
                 "the release {} holds no macOS or Linux archive. Sampo reads the platform from the asset name, as in {}-x86_64-apple-darwin.tar.gz",
@@ -62,7 +67,7 @@ impl Channel for Tap<'_> {
             &entry.description,
             &entry.homepage,
             &entry.license,
-            delivery.github,
+            delivery.client,
         )?;
         let formula = Formula {
             name: &self.formula,
@@ -83,7 +88,7 @@ impl Channel for Tap<'_> {
             ));
         }
         Manifest {
-            url: &tap_url(&entry.tap),
+            url: &tap_url(&entry.tap, delivery.taps_url),
             credential: Credential::Token(TAP_TOKEN),
             branch: None,
             files: &[(&path, &formula)],
@@ -95,8 +100,8 @@ impl Channel for Tap<'_> {
     }
 }
 
-/// Expands `owner/repo` on the GitHub instance of the workflow. Anything else is a git URL already.
-fn tap_url(tap: &str) -> String {
+/// Expands `owner/repo` under `taps_url`. Anything else is a git URL already.
+fn tap_url(tap: &str, taps_url: &str) -> String {
     let is_part = |part: &str| {
         !part.is_empty()
             && !part.starts_with('.')
@@ -106,11 +111,7 @@ fn tap_url(tap: &str) -> String {
     };
     match tap.split_once('/') {
         Some((owner, repo)) if is_part(owner) && is_part(repo) => {
-            let server = std::env::var("GITHUB_SERVER_URL")
-                .ok()
-                .filter(|url| !url.is_empty())
-                .unwrap_or_else(|| "https://github.com".to_string());
-            format!("{}/{owner}/{repo}.git", server.trim_end_matches('/'))
+            format!("{taps_url}/{owner}/{repo}.git")
         }
         _ => tap.to_string(),
     }
@@ -156,7 +157,7 @@ impl Formula<'_> {
                 };
                 let _ = writeln!(out, "    {cpu} do");
                 let _ = writeln!(out, "      url {}", ruby_string(archive.url));
-                let _ = writeln!(out, "      sha256 {}", ruby_string(archive.sha256));
+                let _ = writeln!(out, "      sha256 {}", ruby_string(&archive.sha256));
                 let _ = writeln!(out, "    end");
             }
             let _ = writeln!(out, "  end");
@@ -255,7 +256,7 @@ mod tests {
                 )
                 .into_boxed_str(),
             ),
-            sha256,
+            sha256: sha256.to_string(),
         }
     }
 
@@ -421,9 +422,14 @@ end
 
     #[test]
     fn expands_only_an_owner_and_repository_pair() {
+        let github = "https://github.com";
         assert_eq!(
-            tap_url("bruits/homebrew-tap"),
+            tap_url("bruits/homebrew-tap", github),
             "https://github.com/bruits/homebrew-tap.git"
+        );
+        assert_eq!(
+            tap_url("bruits/homebrew-tap", "https://example.com/git"),
+            "https://example.com/git/bruits/homebrew-tap.git"
         );
         for url in [
             "https://gitlab.com/bruits/homebrew-tap.git",
@@ -433,7 +439,7 @@ end
             "./tap",
             "../taps/bruits",
         ] {
-            assert_eq!(tap_url(url), url);
+            assert_eq!(tap_url(url, github), url);
         }
     }
 

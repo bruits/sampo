@@ -1,20 +1,22 @@
 //! Ships the binaries of released packages to the channels `[distribute]` names, from the
-//! published GitHub release of each version tag. Its assets carry their URL and sha256, so
-//! nothing is built, and only a bucket has them downloaded.
+//! published release of each version tag on the repository's forge. Its assets carry their URL,
+//! and their sha256 where the forge computes one, so nothing is built, and only a bucket or a
+//! missing sha256 has them downloaded.
 
 mod aur;
+mod downloads;
 mod git_repo;
-mod github;
 mod homebrew;
 mod platform;
 mod s3;
 
 use crate::adapters::spawn_error;
 use crate::errors::{Result, SampoError};
+use crate::forge::{ForgeClient, ForgeKind, Release};
 use crate::release::resolve_config_package;
 use crate::types::{PackageInfo, Workspace};
 use crate::{Config, discover_workspace};
-use github::{GitHub, Release};
+use downloads::Downloads;
 use semver::Version;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -30,7 +32,10 @@ struct Delivery<'a> {
     tag: &'a str,
     version: &'a str,
     release: &'a Release,
-    github: &'a GitHub,
+    client: &'a ForgeClient,
+    downloads: &'a Downloads<'a>,
+    /// Where a tap written as `owner/repo` is.
+    taps_url: &'a str,
     identity: &'a [String],
     dry_run: bool,
 }
@@ -132,7 +137,7 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
     if releases.is_empty() {
         if candidates.is_empty() {
             println!(
-                "No release to distribute: HEAD carries no tag. If this commit was released, fetch its tags with fetch-depth: 0 or fetch-tags: true on actions/checkout."
+                "No release to distribute: HEAD carries no tag. If this commit was released, fetch its tags, e.g. with fetch-depth: 0 or fetch-tags: true on actions/checkout."
             );
         } else {
             println!(
@@ -143,7 +148,13 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
         return Ok(output);
     }
 
-    let github = GitHub::new(&workspace.root, &config)?;
+    let client = ForgeClient::resolve(&workspace.root, &config).ok_or_else(|| {
+        SampoError::Config(
+            "cannot tell which repository holds the releases: set kind, url, and repository under [forge] in .sampo/config.toml".into(),
+        )
+    })?;
+    let kind = client.forge().kind;
+    let taps_url = client.forge().taps_url(&config.forge);
     let identity = git_repo::identity(&workspace.root);
     let mut failures = Vec::new();
     for (tag, version, channels) in releases {
@@ -152,6 +163,7 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
         let pre_release = Version::parse(&version).is_ok_and(|version| !version.pre.is_empty());
         // Read once, and only when a channel takes the release.
         let mut release = None;
+        let downloads = Downloads::new(&client);
         let mut reached_a_channel = false;
         for channel in channels {
             let label = channel.label();
@@ -162,13 +174,15 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
                 continue;
             }
 
-            let outcome = match release.get_or_insert_with(|| github.release(tag)) {
+            let outcome = match release.get_or_insert_with(|| client.release(tag)) {
                 Ok(Some(release)) => channel
                     .feed(&Delivery {
                         tag,
                         version: &version,
                         release,
-                        github: &github,
+                        client: &client,
+                        downloads: &downloads,
+                        taps_url: &taps_url,
                         identity: &identity,
                         dry_run,
                     })
@@ -176,29 +190,41 @@ pub fn run_distribute(root: &Path, dry_run: bool, tags: &[String]) -> Result<Dis
                 Ok(None) if dry_run => Ok((
                     true,
                     format!(
-                        "would receive {} once the GitHub release is published",
+                        "would receive {} once the {kind} release is published",
                         channel.receives()
                     ),
                 )),
                 Ok(None) => Err(format!(
-                    "no published GitHub release for this tag. Publish it with its archives attached, as the Action does with create-github-release and release-assets, then distribute again.{}",
-                    if github.has_token() {
-                        ""
-                    } else {
-                        " If the repository is private, its releases need GITHUB_TOKEN or GH_TOKEN to be read."
+                    "no published {kind} release for this tag. Publish it with its archives attached{}, then distribute again.{}",
+                    match kind {
+                        ForgeKind::GitLab => "",
+                        ForgeKind::GitHub | ForgeKind::Forgejo | ForgeKind::Gitea =>
+                            ", as the Action does with create-github-release and release-assets",
+                    },
+                    match client.forge().token_variable() {
+                        _ if client.has_token() => String::new(),
+                        Some(variable) => format!(
+                            " If the repository is private, set {variable} to a token that can read its releases."
+                        ),
+                        None => format!(
+                            " If the repository is private, distribute it outside this {kind} job, whose token variables are only for its own instance."
+                        ),
                     }
                 )),
                 Err(error) => Err(error.to_string()),
             };
-            match outcome {
-                Ok((changed, outcome)) => {
-                    reached_a_channel |= changed;
-                    println!("  - {label}: {outcome}");
-                }
-                Err(error) => {
-                    println!("  - {label}: failed");
-                    failures.push(format!("{tag} to {label}: {error}"));
-                }
+            let (changed, text) = match outcome {
+                Ok((changed, outcome)) => (Some(changed), outcome),
+                Err(error) => (None, error),
+            };
+            // It can quote what the forge says of the release.
+            let text = client.redacted(&text);
+            if let Some(changed) = changed {
+                reached_a_channel |= changed;
+                println!("  - {label}: {text}");
+            } else {
+                println!("  - {label}: failed");
+                failures.push(format!("{tag} to {label}: {text}"));
             }
         }
         if reached_a_channel {
@@ -250,7 +276,7 @@ fn metadata(
     description: &Option<String>,
     homepage: &Option<String>,
     license: &Option<String>,
-    github: &GitHub,
+    client: &ForgeClient,
 ) -> Result<Metadata> {
     if let (Some(description), Some(homepage), Some(license)) = (description, homepage, license) {
         return Ok(Metadata {
@@ -260,7 +286,7 @@ fn metadata(
         });
     }
 
-    let repository = github.repository()?;
+    let repository = client.repository()?;
     let filled = |value: &Option<String>| value.clone().filter(|text| !text.trim().is_empty());
     Ok(Metadata {
         description: description
@@ -269,10 +295,8 @@ fn metadata(
         homepage: homepage
             .clone()
             .or_else(|| filled(&repository.homepage))
-            .unwrap_or_else(|| repository.html_url.clone()),
-        license: license
-            .clone()
-            .or_else(|| repository.license().map(str::to_string)),
+            .unwrap_or_else(|| repository.web_url.clone()),
+        license: license.clone().or_else(|| repository.license.clone()),
     })
 }
 

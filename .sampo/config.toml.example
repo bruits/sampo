@@ -1,16 +1,19 @@
 # Example Sampo configuration file
 # Copy this to .sampo/config.toml and modify as needed
 
-# GitHub repository configuration
-[github]
-# Optional: explicitly specify the GitHub repository slug
-# This overrides automatic detection from git remote and environment variables
-# Format: "owner/repository-name"
+# Forge that hosts the repository
+# If not specified, Sampo will automatically detect it from:
+# 1. The CI, when it is GitHub's, GitLab's, Forgejo's, or Gitea's
+# 2. The git remote origin URL, on github.com, gitlab.com, codeberg.org, or gitea.com
+# In the CI of another forge, an origin on github.com still means GitHub.
+[forge]
+# What the instance runs: "github", "gitlab", "forgejo", or "gitea"
+kind = "github"
+# Web address of the instance, needed whenever the git remote origin is not on it,
+# even for https://github.com
+url = "https://github.com"
+# Path of the repository on the instance
 repository = "owner/repo"
-
-# If not specified, Sampo will automatically detect the repository from:
-# 1. The GITHUB_REPOSITORY environment variable (useful in GitHub Actions)
-# 2. The git remote origin URL
 
 # Changelog generation options
 [changelog]
@@ -18,7 +21,7 @@ repository = "owner/repo"
 show_commit_hash = true
 # Whether to include author acknowledgments in changelog entries (default: true)
 show_acknowledgments = true
-# GitHub usernames or Git author names to leave out of acknowledgments (default: [])
+# Usernames on the forge or Git author names to leave out of acknowledgments (default: [])
 exclude_acknowledgments = []
 # How to render entries for packages bumped by other packages, such as
 # "Updated dependencies: ..." (default: "list")

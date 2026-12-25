@@ -348,6 +348,47 @@ fn test_release_updates_versions_and_outputs() {
 }
 
 #[test]
+fn test_a_forgejo_job_links_the_changelog_to_its_instance() {
+    let ws = TestWorkspace::new();
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&ws);
+    let (api_url, requests) = serve_github(None, "201 Created");
+
+    let mut env_vars = FxHashMap::default();
+    for (key, value) in [
+        ("GITHUB_WORKSPACE", ws.path().to_string_lossy().to_string()),
+        ("INPUT_COMMAND", "release".to_string()),
+        ("SAMPO_RELEASE_BRANCH", "main".to_string()),
+        ("FORGEJO_ACTIONS", "true".to_string()),
+        ("GITHUB_ACTIONS", "true".to_string()),
+        ("GITHUB_SERVER_URL", "https://git.example.com".to_string()),
+        ("GITHUB_API_URL", api_url),
+        ("GITHUB_REPOSITORY", "owner/repo".to_string()),
+        ("GITHUB_TOKEN", "token".to_string()),
+    ] {
+        env_vars.insert(key.to_string(), value);
+    }
+
+    let output = run_action(&[], &env_vars, ws.path());
+
+    assert_success(&output);
+    let changelog = ws.read_file("crates/foo/CHANGELOG.md");
+    assert!(
+        changelog.contains("](https://git.example.com/owner/repo/commit/"),
+        "{changelog}"
+    );
+    assert!(changelog.contains("Thanks Test User!"), "{changelog}");
+    // The author is looked up where Forgejo serves a commit, and nothing else is asked.
+    let requests = requests.lock().unwrap();
+    assert!(
+        matches!(&requests[..], [only] if only.starts_with("GET /repos/owner/repo/git/commits/")),
+        "{requests:?}"
+    );
+}
+
+#[test]
 fn test_publish_dry_run_with_private_packages() {
     let ws = TestWorkspace::new();
     setup_publish_workspace(&ws);
@@ -620,14 +661,12 @@ const RELEASE_ASSETS: &str = "dist/a.txt, dist/b.txt";
 
 const PUBLISHED_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"assets":[{"name":"a.txt","state":"uploaded"}]}"#;
 
-/// A release as Gitea 28.4 returns it: its assets carry no `state`.
-const PUBLISHED_ON_GITEA_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"prerelease":false,"assets":[{"id":1,"name":"a.txt","size":2048,"download_count":0,"created_at":"2026-12-10T22:27:46+01:00","uuid":"81cdca0e-5ded-40f2-9ebd-a88fd6c88fe7","browser_download_url":"http://127.0.0.1:3300/attachments/81cdca0e-5ded-40f2-9ebd-a88fd6c88fe7"}]}"#;
-
 const IMMUTABLE_WITH_A: &str = r#"{"id":1,"tag_name":"foo-v0.1.0","draft":false,"immutable":true,"assets":[{"name":"a.txt","state":"uploaded"}]}"#;
 
 /// A GitHub API stand-in holding `existing`, a release (published or draft) as JSON without its
-/// URLs, whose uploads answer `upload_status`. Records each request as `METHOD path`, and a
-/// request to a release endpoint with a body as `METHOD path body`.
+/// URLs, whose uploads answer `upload_status`, and `refused.txt` always an error. Records each
+/// request as `METHOD path`, and one to a release endpoint, or that opens a pull request, as
+/// `METHOD path body`.
 fn serve_github(
     existing: Option<&'static str>,
     upload_status: &'static str,
@@ -695,15 +734,26 @@ fn serve_github(
                 r if r.starts_with("PATCH /repos/owner/repo/releases/") => {
                     ("200 OK", "{}".to_string())
                 }
-                r if r.starts_with("POST /upload") => (upload_status, "{}".to_string()),
+                "POST /upload?name=refused.txt" => ("500 Internal Server Error", "{}".to_string()),
+                r if r.starts_with("POST /upload")
+                    || r.starts_with("POST /repos/owner/repo/releases/2/assets?name=") =>
+                {
+                    (upload_status, "{}".to_string())
+                }
+                r if r.starts_with("GET /repos/owner/repo/pulls?") => ("200 OK", "[]".to_string()),
+                "POST /repos/owner/repo/pulls" => (
+                    "201 Created",
+                    r#"{"html_url":"https://example.com/pulls/1"}"#.to_string(),
+                ),
                 _ => ("404 Not Found", String::new()),
             };
-            let recorded_request =
-                if request.contains("/repos/owner/repo/releases") && !body.is_empty() {
-                    format!("{request} {body}")
-                } else {
-                    request
-                };
+            let records_body = request.contains("/repos/owner/repo/releases")
+                || request == "POST /repos/owner/repo/pulls";
+            let recorded_request = if records_body && !body.is_empty() {
+                format!("{request} {body}")
+            } else {
+                request
+            };
             recorded.lock().unwrap().push(recorded_request);
             let _ = (&stream).write_all(
                 format!(
@@ -787,19 +837,17 @@ fn rerun_with_a_tag_at_head_and_assets(
 
 #[test]
 fn test_rerun_completes_the_release_of_a_tag_at_head() {
-    for existing in [PUBLISHED_WITH_A, PUBLISHED_ON_GITEA_WITH_A] {
-        let (ws, output, requests) = rerun_with_a_tag_at_head(Some(existing), "201 Created");
+    let (ws, output, requests) = rerun_with_a_tag_at_head(Some(PUBLISHED_WITH_A), "201 Created");
 
-        assert_success(&output);
-        assert!(
-            requests.contains(&"POST /upload?name=b.txt".to_string())
-                && !requests.contains(&"POST /upload?name=a.txt".to_string())
-                && !requests.iter().any(|request| request.starts_with("PATCH")),
-            "{existing}: {requests:?}"
-        );
-        let outputs = parse_outputs(&ws.file_path("github_output"));
-        assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
-    }
+    assert_success(&output);
+    assert!(
+        requests.contains(&"POST /upload?name=b.txt".to_string())
+            && !requests.contains(&"POST /upload?name=a.txt".to_string())
+            && !requests.iter().any(|request| request.starts_with("PATCH")),
+        "{requests:?}"
+    );
+    let outputs = parse_outputs(&ws.file_path("github_output"));
+    assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
 }
 
 #[test]
@@ -889,6 +937,25 @@ fn test_a_rerun_completes_and_publishes_the_draft_left_behind() {
                 .iter()
                 .any(|request| request.starts_with("PATCH /repos/owner/repo/releases/1 ")),
         "{requests:?}"
+    );
+    let outputs = parse_outputs(&ws.file_path("github_output"));
+    assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
+}
+
+#[test]
+fn test_an_asset_added_to_a_published_release_counts_when_another_fails() {
+    let (ws, output, _) = rerun_with_a_tag_at_head_and_assets(
+        Some(PUBLISHED_WITH_A),
+        "201 Created",
+        "dist/b.txt, dist/a.txt => refused.txt",
+        "true",
+    );
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "one upload must fail");
+    assert!(
+        stderr.contains("'refused.txt'") && !stderr.contains("'b.txt'"),
+        "{stderr}"
     );
     let outputs = parse_outputs(&ws.file_path("github_output"));
     assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
@@ -996,20 +1063,10 @@ fn test_a_rerun_reuses_the_published_release_without_assets() {
     );
 
     assert_success(&output);
-    let create = requests
-        .iter()
-        .position(|request| request.starts_with("POST /repos/owner/repo/releases "));
-    let reuse = requests
-        .iter()
-        .position(|request| request.starts_with("GET /repos/owner/repo/releases/tags/foo-v0.1.0"));
-    assert!(
-        matches!((create, reuse), (Some(create), Some(reuse)) if create < reuse)
-            && !requests.iter().any(|request| {
-                request.starts_with("PATCH")
-                    || request.starts_with("POST /upload")
-                    || request.contains("per_page")
-            }),
-        "{requests:?}"
+    assert_eq!(
+        requests,
+        ["GET /repos/owner/repo/releases/tags/foo-v0.1.0"],
+        "the release is found, so nothing is written"
     );
 }
 
@@ -1431,8 +1488,234 @@ fn test_auto_mode_detects_changesets() {
     );
 }
 
-/// Runs `auto` as a dry run against a bare origin and a GitHub API that records its requests.
-fn dry_run_auto(ws: &TestWorkspace) -> (Output, String, Vec<String>) {
+/// A run of the action in a job of the instance `flag` names, on a checkout pushed to `origin`.
+fn forge_job(ws: &TestWorkspace, flag: &str, inputs: &[(&str, &str)]) -> ForgeJob {
+    git(ws.path(), &["branch", "-M", "main"]);
+    let origin = add_bare_origin(ws);
+    git(ws.path(), &["push", "origin", "main"]);
+    let (api_url, requests) = serve_github(None, "201 Created");
+
+    let workspace = ws.path().to_string_lossy().to_string();
+    let mut env_vars: FxHashMap<String, String> = [
+        ("GITHUB_WORKSPACE", workspace.as_str()),
+        ("SAMPO_RELEASE_BRANCH", "main"),
+        (flag, "true"),
+        ("GITHUB_ACTIONS", "true"),
+        ("GITHUB_SERVER_URL", "https://git.example.com"),
+        ("GITHUB_API_URL", api_url.as_str()),
+        ("GITHUB_REPOSITORY", "owner/repo"),
+        ("GITHUB_TOKEN", "token"),
+        // Keep the developer's git configuration (signing, hooks) out of the commits.
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ]
+    .iter()
+    .chain(inputs)
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    env_vars.insert(
+        "GITHUB_OUTPUT".to_string(),
+        origin.path().join("output").to_string_lossy().to_string(),
+    );
+
+    let output = run_action(&[], &env_vars, ws.path());
+    let requests = requests.lock().unwrap().clone();
+    ForgeJob {
+        origin,
+        output,
+        requests,
+    }
+}
+
+struct ForgeJob {
+    origin: TempDir,
+    output: Output,
+    requests: Vec<String>,
+}
+
+impl ForgeJob {
+    fn branches(&self) -> String {
+        let output = Command::new("git")
+            .args(["branch", "--format=%(refname:short)"])
+            .current_dir(self.origin.path())
+            .output()
+            .expect("failed to list the origin's branches");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+}
+
+#[test]
+fn test_auto_opens_the_release_pr_on_each_forge() {
+    for flag in ["GITHUB_ACTIONS", "FORGEJO_ACTIONS", "GITEA_ACTIONS"] {
+        let ws = TestWorkspace::new();
+        WorkspaceBuilder::new()
+            .with_changesets()
+            .with_git()
+            .build(&ws);
+
+        let job = forge_job(&ws, flag, &[("INPUT_COMMAND", "auto")]);
+
+        assert_success(&job.output);
+        let stdout = String::from_utf8_lossy(&job.output.stdout);
+        assert!(
+            stdout.contains("PR created successfully: https://example.com/pulls/1"),
+            "{flag}: {stdout}"
+        );
+        assert_eq!(job.branches(), "main\nrelease/main");
+        let [.., look, open] = &job.requests[..] else {
+            panic!("{flag}: {:?}", job.requests);
+        };
+        assert!(look.starts_with("GET /repos/owner/repo/pulls?"), "{look}");
+        assert!(open.starts_with("POST /repos/owner/repo/pulls {"), "{open}");
+        let outputs = parse_outputs(&job.origin.path().join("output"));
+        assert_eq!(outputs.get("released").map(String::as_str), Some("true"));
+    }
+}
+
+#[test]
+fn test_auto_writes_to_the_jobs_repository_and_links_to_the_configured_one() {
+    for (section, warnings) in [
+        ("[github]\nrepository = \"upstream/repo\"\n", 1),
+        (
+            "[forge]\nkind = \"github\"\nrepository = \"upstream/repo\"\n",
+            0,
+        ),
+    ] {
+        let ws = TestWorkspace::new();
+        // Before the workspace is built, so the initial commit holds it.
+        ws.write_file(".sampo/config.toml", section);
+        WorkspaceBuilder::new()
+            .with_changesets()
+            .with_git()
+            .build(&ws);
+
+        let inputs = [
+            ("INPUT_COMMAND", "auto"),
+            ("GITHUB_SERVER_URL", "https://github.com"),
+        ];
+        let job = forge_job(&ws, "GITHUB_ACTIONS", &inputs);
+
+        assert_success(&job.output);
+        let (reads, writes): (Vec<_>, Vec<_>) = job
+            .requests
+            .iter()
+            .partition(|request| request.starts_with("GET "));
+        let [pull_request] = &writes[..] else {
+            panic!("{writes:?}");
+        };
+        assert!(
+            pull_request.starts_with("POST /repos/owner/repo/pulls {"),
+            "{pull_request}"
+        );
+        // Authors are looked up where the links go, on the stand-in too.
+        assert!(
+            reads
+                .iter()
+                .any(|request| request.starts_with("GET /repos/upstream/repo/commits/")),
+            "{reads:?}"
+        );
+
+        let changelog = Command::new("git")
+            .args(["show", "release/main:crates/foo/CHANGELOG.md"])
+            .current_dir(job.origin.path())
+            .output()
+            .expect("failed to read the released changelog");
+        let changelog = String::from_utf8_lossy(&changelog.stdout);
+        let link = "](https://github.com/upstream/repo/commit/";
+        assert!(changelog.contains(link), "{changelog}");
+        assert!(pull_request.contains(link), "{pull_request}");
+
+        let stderr = String::from_utf8_lossy(&job.output.stderr);
+        assert_eq!(
+            stderr.matches("is deprecated").count(),
+            warnings,
+            "{stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&job.output.stdout);
+        let outputs = fs::read_to_string(job.origin.path().join("output")).unwrap();
+        for text in [&*stdout, &*outputs, &**pull_request, &*changelog] {
+            assert!(!text.contains("deprecated"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn test_publish_completes_a_release_off_github_and_says_what_it_ignores() {
+    for (flag, forge) in [("FORGEJO_ACTIONS", "Forgejo"), ("GITEA_ACTIONS", "Gitea")] {
+        let ws = TestWorkspace::new();
+        setup_publish_workspace(&ws);
+        ws.write_file("dist/a.txt", "a");
+
+        let job = forge_job(
+            &ws,
+            flag,
+            &[
+                ("INPUT_COMMAND", "publish"),
+                ("INPUT_CREATE_GITHUB_RELEASE", "true"),
+                ("INPUT_RELEASE_ASSETS", "dist/a.txt"),
+                ("INPUT_OPEN_DISCUSSION", "true"),
+            ],
+        );
+
+        assert_success(&job.output);
+        let stderr = String::from_utf8_lossy(&job.output.stderr);
+        assert!(
+            stderr.contains("Warning: open-discussion") && stderr.contains(forge),
+            "{stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&job.output.stdout);
+        assert!(
+            stdout.contains(&format!(
+                "Published {forge} release for foo-v0.1.0: https://git.example.com/owner/repo/releases/tag/foo-v0.1.0"
+            )),
+            "{stdout}"
+        );
+        assert!(
+            job.requests
+                .contains(&"POST /repos/owner/repo/releases/2/assets?name=a.txt a".to_string()),
+            "{:?}",
+            job.requests
+        );
+        let outputs = parse_outputs(&job.origin.path().join("output"));
+        assert_eq!(outputs.get("published").map(String::as_str), Some("true"));
+    }
+}
+
+#[test]
+fn test_commit_via_api_stops_off_github_before_anything_is_written() {
+    for flag in ["FORGEJO_ACTIONS", "GITEA_ACTIONS"] {
+        let ws = TestWorkspace::new();
+        WorkspaceBuilder::new()
+            .with_changesets()
+            .with_git()
+            .build(&ws);
+
+        let inputs = [
+            ("INPUT_COMMAND", "auto"),
+            ("INPUT_COMMIT_VIA_API", "true"),
+            // `origin` reads as a repository on github.com, which must not pass for the job's
+            // forge. Git refuses to reach it.
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "url.git@github.com:upstream/.insteadOf"),
+            ("GIT_CONFIG_VALUE_0", "/"),
+            ("GIT_ALLOW_PROTOCOL", "file"),
+        ];
+        let job = forge_job(&ws, flag, &inputs);
+
+        assert!(!job.output.status.success());
+        let stderr = String::from_utf8_lossy(&job.output.stderr);
+        assert!(
+            stderr.contains("commit-via-api only works on GitHub"),
+            "{stderr}"
+        );
+        assert!(job.requests.is_empty(), "{:?}", job.requests);
+        assert_eq!(job.branches(), "main");
+        assert!(ws.exists(".sampo/changesets/add-feature.md"));
+    }
+}
+
+/// Runs `auto` against a bare origin and a GitHub API that records its requests.
+fn run_auto(ws: &TestWorkspace, dry_run: bool) -> (Output, String, Vec<String>) {
     git(ws.path(), &["branch", "-M", "main"]);
     let remote = add_bare_origin(ws);
     git(ws.path(), &["push", "origin", "main"]);
@@ -1449,7 +1732,7 @@ fn dry_run_auto(ws: &TestWorkspace) -> (Output, String, Vec<String>) {
         output_file.to_string_lossy().to_string(),
     );
     env_vars.insert("INPUT_COMMAND".to_string(), "auto".to_string());
-    env_vars.insert("INPUT_DRY_RUN".to_string(), "true".to_string());
+    env_vars.insert("INPUT_DRY_RUN".to_string(), dry_run.to_string());
     env_vars.insert("SAMPO_RELEASE_BRANCH".to_string(), "main".to_string());
     env_vars.insert("GITHUB_REPOSITORY".to_string(), "owner/repo".to_string());
     env_vars.insert("GITHUB_TOKEN".to_string(), "token".to_string());
@@ -1458,7 +1741,7 @@ fn dry_run_auto(ws: &TestWorkspace) -> (Output, String, Vec<String>) {
     let output = run_action(&[], &env_vars, ws.path());
     assert_success(&output);
     let outputs = parse_outputs(&output_file);
-    assert_eq!(outputs.get("released").map(String::as_str), Some("false"));
+    assert_eq!(outputs["released"], (!dry_run).to_string());
 
     let branches = Command::new("git")
         .args(["branch", "--format=%(refname:short)"])
@@ -1478,14 +1761,53 @@ fn test_auto_dry_run_prepares_no_release_pr() {
         .with_git()
         .build(&ws);
 
-    let (output, branches, requests) = dry_run_auto(&ws);
+    let (output, branches, requests) = run_auto(&ws, true);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("foo"), "the plan is shown, got: {stdout}");
     assert_eq!(branches, "main", "a dry run must push no branch");
-    assert!(requests.is_empty(), "a dry run must not call GitHub");
+    // The plan credits the author of each changeset, whom it asks GitHub for.
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.starts_with("GET /repos/owner/repo/")),
+        "a dry run must change nothing on GitHub, got: {requests:?}"
+    );
     assert!(ws.exists(".sampo/changesets/add-feature.md"));
     assert!(ws.read_file("crates/foo/Cargo.toml").contains("0.1.0"));
+}
+
+#[test]
+fn test_a_deprecated_setting_warns_once_on_stderr() {
+    let ws = TestWorkspace::new();
+    // Before the workspace is built, so the initial commit holds it.
+    ws.write_file(
+        ".sampo/config.toml",
+        "[github]\nrepository = \"owner/repo\"\n",
+    );
+    WorkspaceBuilder::new()
+        .with_changesets()
+        .with_git()
+        .build(&ws);
+
+    let (output, _, requests) = run_auto(&ws, false);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("Warning: [github] repository in .sampo/config.toml is deprecated")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stdout.contains("deprecated"), "{stdout}");
+    assert!(!ws.read_file("github_output").contains("deprecated"));
+    let pull_request = requests
+        .iter()
+        .find(|request| request.starts_with("POST /repos/owner/repo/pulls"))
+        .expect("the release PR is opened");
+    assert!(!pull_request.contains("deprecated"), "{pull_request}");
 }
 
 #[test]
@@ -1501,7 +1823,7 @@ fn test_auto_dry_run_prepares_no_stabilize_pr() {
         .with_git()
         .build(&ws);
 
-    let (_, branches, requests) = dry_run_auto(&ws);
+    let (_, branches, requests) = run_auto(&ws, true);
 
     assert_eq!(branches, "main", "a dry run must push no branch");
     assert!(requests.is_empty(), "a dry run must not call GitHub");

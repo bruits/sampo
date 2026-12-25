@@ -5,11 +5,11 @@ use sampo_core::types::{
     ChangelogCategory, PackageSpecifier, SpecResolution, format_ambiguity_options,
 };
 use sampo_core::{
-    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, PublishExtraArgs,
-    PublishOutput, detect_all_dependency_explanations, detect_github_repo_slug_with_config,
-    discover_workspace, enrich_changeset_message, filter_prerelease_entries,
-    get_commit_hash_for_path, load_changesets, mirror_parents, run_publish as core_publish,
-    run_release as core_release, run_stabilize_release as core_stabilize_release,
+    AcknowledgmentStyle, Acknowledgments, AutomaticEntries, Config, ForgeClient, PublishExtraArgs,
+    PublishOutput, detect_all_dependency_explanations, discover_workspace,
+    enrich_changeset_message, filter_prerelease_entries, get_commit_hash_for_path, load_changesets,
+    mirror_parents, run_publish as core_publish, run_release as core_release,
+    run_stabilize_release as core_stabilize_release,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -188,12 +188,7 @@ pub fn build_release_pr_body(
     // Group messages per canonical package id by category
     let mut messages_by_pkg: BTreeMap<String, Vec<(String, ChangelogCategory)>> = BTreeMap::new();
 
-    // Resolve GitHub slug and token for commit links and acknowledgments
-    let repo_slug =
-        detect_github_repo_slug_with_config(workspace, config.github_repository.as_deref());
-    let github_token = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .or_else(|| std::env::var("GH_TOKEN").ok());
+    let client = ForgeClient::resolve(workspace, config);
 
     for cs in &changesets {
         let mut enriched: Option<String> = None;
@@ -212,8 +207,7 @@ pub fn build_release_pr_body(
                                 &cs.message,
                                 &hash,
                                 workspace,
-                                repo_slug.as_deref(),
-                                github_token.as_deref(),
+                                client.as_ref(),
                                 config.changelog_show_commit_hash,
                                 config
                                     .changelog_show_acknowledgments
@@ -982,5 +976,66 @@ mod tests {
         assert!(pr_body.contains("## example 0.1.0 -> 0.2.0"));
         assert!(pr_body.contains("### Minor changes"));
         assert!(pr_body.contains("- feat: add new thing"));
+    }
+
+    #[test]
+    fn the_pr_body_links_commits_to_the_configured_forge() {
+        let _branch = EnvVarGuard::set_branch("main");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let write = |path: &str, contents: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname=\"example\"\nversion=\"0.1.0\"\n",
+        );
+        write("src/lib.rs", "");
+        write(
+            ".sampo/config.toml",
+            "[forge]\nkind = \"gitlab\"\nurl = \"http://127.0.0.1:9\"\nrepository = \"group/project\"\n",
+        );
+        write(
+            ".sampo/changesets/minor.md",
+            "---\nexample: minor\n---\n\nAdded a thing.\n",
+        );
+        for args in [
+            &["init", "--quiet"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=Ann",
+                "-c",
+                "user.email=ann@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "-m",
+                "Add",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+
+        let config = Config::load(root).unwrap();
+        let plan = capture_release_plan(root).unwrap();
+        let pr_body = build_release_pr_body(root, &plan.releases, &config, false).unwrap();
+
+        assert!(
+            pr_body.contains("](http://127.0.0.1:9/group/project/-/commit/"),
+            "{pr_body}"
+        );
+        assert!(
+            pr_body.contains("Added a thing. — Thanks Ann!"),
+            "{pr_body}"
+        );
     }
 }

@@ -5,8 +5,9 @@ use crate::types::PackageInfo;
 use std::fs;
 use std::process::Command;
 
-/// Mirrors every asset of a release under `<prefix>/<tag>/`, the layout of GitHub's download
-/// URLs. The AWS CLI finds its credentials in its own environment variables and files.
+/// Mirrors every asset of a release under `<prefix>/<tag>/`, the layout of the download URLs of
+/// GitHub, Forgejo, and Gitea. The AWS CLI finds its credentials in its own environment variables
+/// and files.
 pub(super) struct Bucket<'a> {
     package: &'a PackageInfo,
     entry: &'a S3Bucket,
@@ -61,7 +62,7 @@ impl Channel for Bucket<'_> {
         }
         // Before the first upload, and in a dry run too.
         for asset in assets {
-            asset.downloadable()?;
+            delivery.client.check_name(asset)?;
         }
         let destination = self.destination(delivery.tag);
         let count = match assets.len() {
@@ -72,9 +73,8 @@ impl Channel for Bucket<'_> {
             return Ok((true, format!("would upload {count} to {destination}")));
         }
 
-        let downloads = tempfile::tempdir()?;
         for asset in assets {
-            let file = delivery.github.download(asset, downloads.path())?;
+            let file = delivery.downloads.file(asset)?;
             let mut upload = Command::new("aws");
             upload.args(["s3", "cp", "--only-show-errors"]);
             if let Some(endpoint) = &self.entry.endpoint {

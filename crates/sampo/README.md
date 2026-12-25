@@ -129,10 +129,10 @@ Finally, run `sampo publish` to publish updated packages to their respective reg
 
 #### 4. Distribute binaries
 
-If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the GitHub Release of each version tag on the current commit. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
+If your packages ship binaries, run `sampo distribute` to send each release to the channels listed in the [`[distribute]` section](#distribute-section), such as a Homebrew tap. Sampo reads the release of each version tag on the current commit, on GitHub, GitLab, Forgejo, or Gitea. A tap or an AUR package that already holds the release is left as it is, so the command can run again after a failure. This step can also be automated in CI/CD pipelines using [Sampo GitHub Action](../sampo-github-action#distributing-binaries).
 
 > [!IMPORTANT]
-> Build the archives in your own workflow, and attach them to the GitHub Release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input.
+> Build the archives in your own workflow, and attach them to the release first, for example with the action's [`release-assets`](../sampo-github-action#uploading-release-assets-in-github-releases) input on GitHub, Forgejo, or Gitea. On GitLab, attach them as release links, each named after its file (e.g. `my-cli_linux_amd64.tar.gz`). A link can point to a file of the project's generic package registry.
 
 > [!TIP]
 > Use `--dry-run` to see what each channel would receive. Use `--tag <tag>` to distribute the release of a given tag, for example the latest release right after you add a channel.
@@ -164,7 +164,9 @@ The `.sampo/config.toml` file allows you to customize Sampo's behavior. Example 
 default_branch = "main"
 release_branches = ["3.x"]
 
-[github]
+[forge]
+kind = "github"
+url = "https://github.com"
 repository = "owner/repo"
 
 [changesets]
@@ -225,9 +227,46 @@ bucket = "my-releases"
 
 `tag_unpublished`: Which unpublishable packages `sampo publish` tags (default: `true`, all of them). Set it to `false` to tag none, or to a list of patterns, matched like `packages.ignore`, to tag only those matching one.
 
+### `[forge]` section
+
+The forge that hosts the repository, where changelogs link commits and Sampo looks up their authors. You can often leave it out: Sampo recognises GitHub, GitLab, Forgejo, and Gitea from their own CI, and from an `origin` remote on github.com, gitlab.com, codeberg.org, or gitea.com. In the CI of another forge, an `origin` remote on github.com still means GitHub. Outside its CI, a self-hosted instance has to be named:
+
+```toml
+[forge]
+kind = "gitlab"
+url = "https://gitlab.example.com"
+```
+
+`kind`: What the instance runs, `"github"`, `"gitlab"`, `"forgejo"`, or `"gitea"`. Required for a self-hosted instance.
+
+`url`: The web address of the instance, with its path if it has one (e.g. `https://example.com/gitlab`). If not set, Sampo takes it from the CI or the `origin` remote.
+
+`repository`: The path of the repository on the instance, such as "owner/repo" or "group/subgroup/project". If not set, Sampo takes it from the CI or the `origin` remote. For a GitHub repository, a `GITHUB_REPOSITORY` environment variable you set yourself is read before `origin`. Set `repository` with `url` when `origin` is on another domain than the web address, as in `git@ssh.gitlab.example.com:group/project.git`.
+
+To look up commit authors and read releases, Sampo takes the token of the forge from the environment. Public repositories can be read without one.
+
+| Forge   | Variable                     | In the forge's own CI                                        |
+| ------- | ---------------------------- | ------------------------------------------------------------ |
+| GitHub  | `GITHUB_TOKEN` or `GH_TOKEN` | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
+| GitLab  | `GITLAB_TOKEN`               | Nothing to set, Sampo falls back to the job's `CI_JOB_TOKEN` |
+| Forgejo | `FORGEJO_TOKEN`              | Nothing to set, the runner exports it                        |
+| Gitea   | `GITEA_TOKEN`                | Pass `secrets.GITHUB_TOKEN` as `GITHUB_TOKEN`                |
+
+Sampo picks the variable by the kind of forge alone, so it must hold a token of the instance that hosts the repository.
+
+> [!NOTE]
+> The token a CI gives to a job is only sent to the instance the job runs on. To reach another instance from there, set the variable of its forge (`GH_TOKEN` for GitHub) to a token of that instance, and never to the job's own. A Forgejo job cannot do this for another Forgejo instance, because its runner fills `FORGEJO_TOKEN` itself.
+>
+> Before GitLab 18.4, `CI_JOB_TOKEN` cannot look up the commit authors of a private project. Set `GITLAB_TOKEN` there to credit accounts.
+
 ### `[github]` section
 
-`repository`: The GitHub repository slug in the format "owner/repo". If not set, Sampo uses the `GITHUB_REPOSITORY` environment variable or attempts to detect it from the `origin` git remote. This setting is used to enrich changelog messages with commit hash links and author acknowledgments, especially for first-time contributors.
+> [!WARNING]
+> This section is deprecated and will stop working in Sampo 1.0. When it is used, Sampo prints what to write instead.
+
+`repository`: The GitHub repository slug in the format "owner/repo".
+
+The `GITHUB_REPOSITORY` environment variable is deprecated in the same way when you set it yourself in GitLab CI, or when the `origin` remote is on gitlab.com, codeberg.org, or gitea.com. A `[forge]` section that sets `kind` and `repository` takes precedence over it.
 
 ### `[changesets]` section
 
@@ -238,11 +277,11 @@ bucket = "my-releases"
 > [!WARNING]
 > Commit hash links and author acknowledgments won't work in shallow clones or CI environments where the full git history is not available.
 
-`show_commit_hash`: Whether to include commit hash links in changelog entries (default: `true`). When enabled, changelog entries include clickable commit hash links that point to the commit on GitHub.
+`show_commit_hash`: Whether to include commit hash links in changelog entries (default: `true`). When enabled, changelog entries include clickable commit hash links that point to the commit on the repository's forge (see [`[forge]`](#forge-section)).
 
-`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries include author acknowledgments with special messages for first-time contributors.
+`show_acknowledgments`: Whether to include author acknowledgments in changelog entries (default: `true`). When enabled, changelog entries thank the author by the name of their account on the repository's forge, or by their Git author name when the forge knows no account. On GitLab, the account is the author of the merge request that brought the commit. On GitHub, first-time contributors get a special message when a token is set.
 
-`exclude_acknowledgments`: GitHub usernames or Git author names to leave out of acknowledgments, matched case-insensitively (default: `[]`). Sampo thanks the Git author name when it can't resolve the GitHub username, so list both, e.g. `exclude_acknowledgments = ["octocat", "The Octocat"]`.
+`exclude_acknowledgments`: Usernames on the repository's forge or Git author names to leave out of acknowledgments, matched case-insensitively (default: `[]`). Sampo thanks the Git author name when it can't resolve the username, so list both, e.g. `exclude_acknowledgments = ["octocat", "The Octocat"]`.
 
 `show_release_date`: Whether to append a release date to each changelog heading (default: `true`).
 
@@ -279,7 +318,7 @@ Sampo detects packages within the same monorepo (even one mixing ecosystems) tha
 
 `linked`: An array of package groups (default: `[]`) whose packages released together share the highest bump level among them. Each group is an array of packages and can mix ecosystems. Unlike in `fixed`, a package of the group that is not released stays unchanged. For example: if `linked = [["cargo/a", "cargo/b"]]` where `cargo/a` depends on `cargo/b`, when `cargo/b` gets a major bump, the dependency cascade patches `cargo/a`, which the group then raises to a major bump. If only `cargo/a` gets a minor bump, `cargo/b` stays unchanged.
 
-`mirrored`: An array of groups (default: `[]`). Each group lists a parent package, then its mirrors. A mirror always carries the parent's exact version, like the per-platform npm packages of a binary. For example: with `mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]`, both npm packages are released whenever `cargo/my-cli` is, with its version, and their changelogs repeat its section. Mirrors do not appear in the `sampo add` and `sampo pre` prompts or in the release PR. They get tags but no GitHub release. `sampo release` refuses a changeset that names a mirror. `sampo add`, `sampo pre`, `sampo release`, and `sampo publish` refuse a group where a mirror's version differs from its parent's, a mirror has two parents or mirrors of its own, no mirror is listed, or a member is ignored.
+`mirrored`: An array of groups (default: `[]`). Each group lists a parent package, then its mirrors. A mirror always carries the parent's exact version, like the per-platform npm packages of a binary. For example: with `mirrored = [["cargo/my-cli", "npm/my-cli-linux-x64", "npm/my-cli-darwin-arm64"]]`, both npm packages are released whenever `cargo/my-cli` is, with its version, and their changelogs repeat its section. Mirrors do not appear in the `sampo add` and `sampo pre` prompts or in the release PR. They get tags but no release. `sampo release` refuses a changeset that names a mirror. `sampo add`, `sampo pre`, `sampo release`, and `sampo publish` refuse a group where a mirror's version differs from its parent's, a mirror has two parents or mirrors of its own, no mirror is listed, or a member is ignored.
 
 A package, including a mirror's parent, can belong to several `fixed` and `linked` groups. Overlapping `fixed` groups merge into one. `linked` groups stay separate, but a member two of them share ties their levels when it is released. A group shares bump levels only among its own members, so a package bumped only through a dependency outside the group gets a patch.
 
@@ -292,13 +331,15 @@ A package, including a mirror's parent, can belong to several `fixed` and `linke
 
 Lists the channels `sampo distribute` sends each release to. Add one `[[distribute.<channel>]]` entry per package and destination.
 
+Homebrew and the AUR need the sha256 of each archive. Sampo takes it from the forge when it has one, as GitHub does for release assets and GitLab for the files of a project's package registry. Otherwise, as on Forgejo and Gitea, Sampo downloads the archive to compute it.
+
 `package`: The package to distribute, by canonical identifier. Optional in a workspace of one package.
 
 Homebrew and AUR entries also take the following keys:
 
 `binaries`: The executables to install, which must sit at the root of the archive or in its only top-level directory (default: one, named after the package).
 
-`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the GitHub repository). `license` takes an [SPDX identifier](https://spdx.org/licenses/).
+`description`, `homepage`, `license`: What Homebrew and the AUR show for the package (default: those of the repository on its forge). `license` takes an [SPDX identifier](https://spdx.org/licenses/), and has no default on GitLab and Forgejo.
 
 > [!IMPORTANT]
 > For Homebrew and the AUR, Sampo finds the archive of each platform by its file name, which must contain a Rust target triple or a Go-style system and architecture pair, as in `my-cli-aarch64-apple-darwin.tar.gz` or `my-cli_linux_amd64.tar.gz`. Both download it without credentials, so the releases of a private repository can only go to a bucket.
@@ -307,7 +348,7 @@ Homebrew and AUR entries also take the following keys:
 
 Writes a formula from the macOS and Linux archives of the release, and pushes it to a [Homebrew tap](https://docs.brew.sh/Taps). With the tap `owner/homebrew-tap`, your users install the package with `brew install owner/tap/<name>`. Pre-releases are skipped.
 
-`tap`: The repository of the tap, as `owner/repo` on GitHub or as any git URL. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
+`tap`: The repository of the tap, as `owner/repo` on the same forge as the package's repository, or as any git URL. Outside GitHub, your users first run `brew tap owner/tap <url>`. To push over HTTPS, Sampo uses the token in the `HOMEBREW_TAP_TOKEN` environment variable, or git's own credentials when that variable is not set.
 
 `name`: The name of the formula (default: the package name).
 
@@ -321,7 +362,7 @@ Writes the `PKGBUILD` and `.SRCINFO` of a `-bin` package from the Linux archives
 
 #### `[[distribute.s3]]` (beta)
 
-Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
+Uploads every asset of the release to `s3://<bucket>/<prefix>/<tag>/`. Pre-releases are uploaded too. On GitLab, a release link typed `runbook` or `image` is left out, so give the `runbook` type to a link that is not a file. Sampo runs the [AWS CLI](https://aws.amazon.com/cli/), which reads its credentials and region from its usual environment variables, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 `bucket`: The name of the bucket.
 
