@@ -226,7 +226,7 @@ pub struct DistributeArgs {
 
 #[derive(Debug, Args)]
 #[command(after_long_help = "\
-Examples:\n  sampo ci auto --create-release\n  sampo ci check --require\n\nOn a CI other than GitHub Actions, Forgejo Actions, Gitea Actions, and GitLab CI, Sampo takes the forge from [forge] in .sampo/config.toml, or from the origin remote.\n\nGITHUB_TOKEN, GITLAB_TOKEN, FORGEJO_TOKEN, or GITEA_TOKEN authenticates to the forge. Sampo reads the branch from SAMPO_RELEASE_BRANCH, GITHUB_REF_NAME, CI_COMMIT_BRANCH, then git.\n\nThe exit code is 0 when there is nothing to do. `sampo ci check` fails when a changeset is malformed, or with --require when there is none.")]
+Examples:\n  sampo ci auto --create-release\n  sampo ci check --require\n\nOn a CI other than GitHub Actions, Forgejo Actions, Gitea Actions, and GitLab CI, Sampo takes the forge from [forge] in .sampo/config.toml, or from the origin remote.\n\nGITHUB_TOKEN, GITLAB_TOKEN, FORGEJO_TOKEN, or GITEA_TOKEN authenticates to the forge. Sampo reads the branch from SAMPO_RELEASE_BRANCH or GITHUB_REF_NAME, then from git, then from CI_COMMIT_BRANCH on a detached commit.\n\nThe exit code is 0 when there is nothing to do. `sampo ci check` fails when a changeset is malformed, or with --require when there is none.")]
 pub struct CiArgs {
     #[command(subcommand)]
     pub command: CiCommands,

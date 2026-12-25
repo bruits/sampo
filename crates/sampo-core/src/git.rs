@@ -39,24 +39,26 @@ fn branch_override() -> Option<String> {
     BRANCH_OVERRIDE.with(|cell| cell.borrow().clone())
 }
 
-/// GitLab CI and Woodpecker check out a detached commit, and name its branch in
-/// `CI_COMMIT_BRANCH`.
-const BRANCH_VARIABLES: [&str; 3] = [
-    "SAMPO_RELEASE_BRANCH",
-    "GITHUB_REF_NAME",
-    "CI_COMMIT_BRANCH",
-];
+/// What names the branch whatever is checked out.
+const BRANCH_VARIABLES: [&str; 2] = ["SAMPO_RELEASE_BRANCH", "GITHUB_REF_NAME"];
 
 fn branch_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    // Woodpecker names there the target of a pull request, whose commit is on another branch.
-    let on_pull_request =
-        env("CI_PIPELINE_EVENT").is_some_and(|event| event.starts_with("pull_request"));
     BRANCH_VARIABLES
         .iter()
-        .filter(|name| !(on_pull_request && **name == "CI_COMMIT_BRANCH"))
         .filter_map(|name| env(name))
         .map(|value| value.trim().to_string())
         .find(|value| !value.is_empty())
+}
+
+/// The branch of the detached commit that GitLab CI and Woodpecker check out.
+fn detached_branch_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    // Woodpecker names there the target of a pull request, whose commit is on another branch.
+    let on_pull_request =
+        env("CI_PIPELINE_EVENT").is_some_and(|event| event.starts_with("pull_request"));
+    env("CI_COMMIT_BRANCH")
+        .filter(|_| !on_pull_request)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Detect the current git branch, preferring explicit overrides when provided.
@@ -64,18 +66,15 @@ fn branch_from_env(env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 /// Order of precedence:
 /// 1. `SAMPO_RELEASE_BRANCH`
 /// 2. `GITHUB_REF_NAME`
-/// 3. `CI_COMMIT_BRANCH`, except in a pull request pipeline
-/// 4. `git rev-parse --abbrev-ref HEAD`
+/// 3. `git rev-parse --abbrev-ref HEAD`
+/// 4. `CI_COMMIT_BRANCH` when git names no branch, except in a pull request pipeline
 pub fn current_branch() -> Result<String> {
     #[cfg(test)]
     if let Some(branch) = branch_override() {
         return Ok(branch);
     }
 
-    match branch_from_env(&|name| std::env::var(name).ok()) {
-        Some(branch) => Ok(branch),
-        None => checked_out_branch(Path::new(".")),
-    }
+    branch_in(Path::new("."), &|name| std::env::var(name).ok())
 }
 
 /// The branch the CI job or the checkout is on, whatever branch `SAMPO_RELEASE_BRANCH` says a
@@ -85,7 +84,14 @@ pub(crate) fn job_branch() -> Option<String> {
         "SAMPO_RELEASE_BRANCH" => None,
         name => std::env::var(name).ok(),
     };
-    branch_from_env(&env).or_else(|| checked_out_branch(Path::new(".")).ok())
+    branch_in(Path::new("."), &env).ok()
+}
+
+fn branch_in(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    if let Some(branch) = branch_from_env(env) {
+        return Ok(branch);
+    }
+    checked_out_branch(dir).or_else(|error| detached_branch_from_env(env).ok_or(error))
 }
 
 fn checked_out_branch(dir: &Path) -> Result<String> {
@@ -158,38 +164,8 @@ pub(crate) fn credential_helper(user: &str, variable: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_branch_comes_from_the_first_variable_that_names_one() {
-        let branch = |env: &[(&str, &str)]| {
-            branch_from_env(&|name| {
-                env.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| value.to_string())
-            })
-        };
-        let all = [
-            ("CI_COMMIT_BRANCH", "ci"),
-            ("GITHUB_REF_NAME", "github"),
-            ("SAMPO_RELEASE_BRANCH", " sampo "),
-        ];
-        assert_eq!(branch(&all).as_deref(), Some("sampo"));
-        assert_eq!(branch(&all[..2]).as_deref(), Some("github"));
-        assert_eq!(branch(&all[..1]).as_deref(), Some("ci"));
-        assert_eq!(branch(&[]), None);
-        for event in ["pull_request", "pull_request_closed"] {
-            let env = [("CI_PIPELINE_EVENT", event), all[0]];
-            assert_eq!(branch(&env), None);
-        }
-        let push = [("CI_PIPELINE_EVENT", "push"), all[0]];
-        assert_eq!(branch(&push).as_deref(), Some("ci"));
-        assert_eq!(
-            branch(&[("SAMPO_RELEASE_BRANCH", " "), ("CI_COMMIT_BRANCH", "ci")]).as_deref(),
-            Some("ci")
-        );
-    }
-
-    #[test]
-    fn a_detached_checkout_asks_for_the_variable() {
+    /// A repository on the branch `trunk`, or on a detached commit.
+    fn checkout(detached: bool) -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let status = Command::new("git")
@@ -202,10 +178,61 @@ mod tests {
         };
         git(&["init", "--quiet", "--initial-branch", "trunk"]);
         git(&["commit", "--quiet", "--allow-empty", "--message", "init"]);
-        assert_eq!(checked_out_branch(temp.path()).unwrap(), "trunk");
+        if detached {
+            git(&["checkout", "--quiet", "--detach"]);
+        }
+        temp
+    }
 
-        git(&["checkout", "--quiet", "--detach"]);
-        let error = checked_out_branch(temp.path()).unwrap_err().to_string();
-        assert!(error.contains("Set SAMPO_RELEASE_BRANCH"), "{error}");
+    fn branch(dir: &Path, env: &[(&str, &str)]) -> Result<String> {
+        branch_in(dir, &|name| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn the_branch_comes_from_the_first_variable_that_names_one() {
+        let all = [
+            ("CI_COMMIT_BRANCH", "ci"),
+            ("GITHUB_REF_NAME", "github"),
+            ("SAMPO_RELEASE_BRANCH", " sampo "),
+        ];
+        for detached in [true, false] {
+            let temp = checkout(detached);
+            assert_eq!(branch(temp.path(), &all).unwrap(), "sampo");
+            assert_eq!(branch(temp.path(), &all[..2]).unwrap(), "github");
+            let blank = [("SAMPO_RELEASE_BRANCH", " "), all[1]];
+            assert_eq!(branch(temp.path(), &blank).unwrap(), "github");
+        }
+    }
+
+    #[test]
+    fn ci_commit_branch_names_the_branch_of_a_detached_commit_alone() {
+        let ci = ("CI_COMMIT_BRANCH", " ci ");
+        let attached = checkout(false);
+        assert_eq!(branch(attached.path(), &[ci]).unwrap(), "trunk");
+
+        let detached = checkout(true);
+        assert_eq!(branch(detached.path(), &[ci]).unwrap(), "ci");
+        let push = [("CI_PIPELINE_EVENT", "push"), ci];
+        assert_eq!(branch(detached.path(), &push).unwrap(), "ci");
+        for event in ["pull_request", "pull_request_closed"] {
+            let env = [("CI_PIPELINE_EVENT", event), ci];
+            assert!(branch(detached.path(), &env).is_err());
+        }
+    }
+
+    #[test]
+    fn a_detached_checkout_asks_for_the_variable() {
+        let attached = checkout(false);
+        assert_eq!(branch(attached.path(), &[]).unwrap(), "trunk");
+
+        let detached = checkout(true);
+        for env in [&[][..], &[("CI_COMMIT_BRANCH", " ")]] {
+            let error = branch(detached.path(), env).unwrap_err().to_string();
+            assert!(error.contains("Set SAMPO_RELEASE_BRANCH"), "{error}");
+        }
     }
 }
