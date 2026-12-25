@@ -1,5 +1,7 @@
 use crate::errors::SampoError;
-use crate::forge::{ForgeKind, is_repository_path, normalize_url};
+use crate::forge::{
+    ForgeKind, check_instance, check_is_not_repository, is_repository_path, origin_url,
+};
 use crate::tag_template::TagTemplate;
 use crate::types::PackageKind;
 use std::collections::BTreeSet;
@@ -312,7 +314,7 @@ impl ForgeConfig {
         };
         section.expect_keys(&["kind", "url", "repository"])?;
 
-        let mut kind = section
+        let kind = section
             .string("kind")?
             .map(|kind| kind.parse::<ForgeKind>().map_err(invalid))
             .transpose()?;
@@ -320,33 +322,13 @@ impl ForgeConfig {
         let url = section
             .string("url")?
             .map(|url| {
-                normalize_url(&url).ok_or_else(|| {
-                    invalid(format!(
-                        "url '{url}' is not the web address of an instance, such as https://git.example.com"
-                    ))
-                })
+                check_instance(&url, kind).map_err(|reason| invalid(format!("url: {reason}")))
             })
             .transpose()?;
-        if let Some(url) = &url {
-            match (ForgeKind::of_public_url(url), kind) {
-                (Some((_, address)), _) if address != *url => {
-                    return Err(invalid(format!("url '{url}' must be {address}")));
-                }
-                (Some((public, _)), Some(named)) if public != named => {
-                    return Err(invalid(format!(
-                        "{url} runs {public}, and kind says {named}"
-                    )));
-                }
-                (Some((public, _)), _) => kind = Some(public),
-                (None, Some(_)) => {}
-                (None, None) => {
-                    return Err(invalid(format!(
-                        "url '{url}' needs a kind (one of: {})",
-                        ForgeKind::NAMES
-                    )));
-                }
-            }
-        }
+        let (kind, url) = match url {
+            Some((kind, url)) => (Some(kind), Some(url)),
+            None => (kind, None),
+        };
 
         let repository = section.string("repository")?;
         if let Some(repository) = &repository
@@ -480,6 +462,10 @@ impl Config {
             return Err(SampoError::Config(
                 "[github] repository and [forge] are both set: remove the [github] section".into(),
             ));
+        }
+        if forge.url.is_some() {
+            check_is_not_repository(&forge, origin_url(root).as_deref())
+                .map_err(|reason| SampoError::Config(format!("forge: url: {reason}")))?;
         }
 
         let changelog_table = value.get("changelog").and_then(|v| v.as_table());
@@ -966,7 +952,7 @@ mod tests {
             ),
             (
                 "[forge]\nkind = \"gitea\"\nurl = \"https://codeberg.org\"\n",
-                "runs Forgejo, and kind says Gitea",
+                "runs Forgejo, not Gitea",
             ),
             (
                 "[forge]\nurl = \"http://github.com\"\n",
@@ -975,6 +961,10 @@ mod tests {
             (
                 "[forge]\nurl = \"https://gitlab.com/group/project\"\n",
                 "must be https://gitlab.com",
+            ),
+            (
+                "[forge]\nkind = \"gitea\"\nurl = \"https://example.com/git/api/v1/\"\n",
+                "url: 'https://example.com/git/api/v1' is the address of the API",
             ),
             (
                 "[forge]\nrepository = \"https://codeberg.org/owner/repo\"\n",
@@ -1007,6 +997,50 @@ mod tests {
                 "{url} gave: {error}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_the_page_of_the_repository_as_the_forge_url() {
+        let error = load_forge_config(
+            "[forge]\nkind = \"gitea\"\nurl = \"https://example.com/git/o/r\"\nrepository = \"o/r\"\n",
+        );
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "Configuration error: forge: url: 'https://example.com/git/o/r' is the address of the repository. Give the one of the instance: https://example.com/git"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "--quiet"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://bot:hunter2@example.com/o/r.git",
+            ],
+        ] {
+            let mut git = std::process::Command::new("git");
+            assert!(
+                git.current_dir(temp.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::create_dir_all(temp.path().join(".sampo")).unwrap();
+        let load = |url: &str| {
+            let text = format!("[forge]\nkind = \"gitea\"\nurl = \"{url}\"\n");
+            fs::write(temp.path().join(".sampo/config.toml"), text).unwrap();
+            Config::load(temp.path())
+        };
+        let error = load("https://example.com/o/r").unwrap_err().to_string();
+        assert!(
+            error.ends_with("Give the one of the instance: https://example.com"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(load("https://example.com").is_ok());
     }
 
     #[test]

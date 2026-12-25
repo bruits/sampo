@@ -1,138 +1,118 @@
-use crate::error::{BotError, Result};
-use octocrab::models::repos::{DiffEntry, DiffEntryStatus};
-use sampo_core::check::{ChangesetCheck, ChangesetFile};
+use crate::error::{Failure, failed};
+use sampo_core::check::{AddedChangesets, CHANGESETS_DIR, ReadLimit, added_changesets};
+use sampo_core::{Approval, ForgeClient, ForgeKind};
+use serde_json::json;
+
+const COMMENT_MARKER: &str = "<!-- sampo-bot:changeset-check -->";
+const DISMISSAL: &str = "Dismissed by Sampo GitHub Bot: changeset removed from PR.";
+
+/// Anyone can open a pull request from a fork, or install the bot on a repository of their own. Each
+/// changeset costs a request and stays in memory until the end of the check.
+const LIMIT: ReadLimit = ReadLimit {
+    files: 100,
+    bytes: 64 * 1024,
+};
 
 pub struct ChangesetAnalysis {
     pub has_changeset: bool,
     pub comment_markdown: String,
 }
 
-pub async fn analyze_pr_changesets(
-    octo: &octocrab::Octocrab,
-    owner: &str,
-    repo: &str,
-    pr: u64,
-    head_ref: &str,
-) -> Result<ChangesetAnalysis> {
-    let files = collect_changeset_files(octo, owner, repo, pr, head_ref).await?;
-    Ok(analyze(&files))
+/// What the bot found on a pull request or merge request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// A release one, which adds no changeset. The bot leaves it alone.
+    Release,
+    Checked {
+        has_changeset: bool,
+    },
 }
 
-fn analyze(files: &[ChangesetFile]) -> ChangesetAnalysis {
+/// Says in one comment which changesets a pull request or merge request adds. Approves it when it
+/// has one, where the forge counts the approval of the bot's account.
+///
+/// Everything comes from the API as it is now, so a webhook that is late or sent twice changes
+/// nothing.
+pub fn check(client: &ForgeClient, number: u64) -> Result<Outcome, Failure> {
+    let details = client
+        .change_request(number)
+        .map_err(failed("failed to read the pull request"))?;
+    let Some(changesets) = added_changesets(client, number, &details, CHANGESETS_DIR, LIMIT)
+        .map_err(failed("failed to evaluate changesets"))?
+    else {
+        return Ok(Outcome::Release);
+    };
+    let analysis = analyze(&changesets);
+
+    let approval = update_approval(client, number, &details.head_commit, analysis.has_changeset);
+    let mut text = analysis.comment_markdown;
+    if client.forge().kind == ForgeKind::GitHub {
+        let approval = approval.as_ref().ok().and_then(Option::as_ref);
+        text.push_str(&review_state(approval, &details.head_commit));
+    }
+    // The comment is useful even when the approval failed.
+    let commented = client
+        .upsert_comment(number, COMMENT_MARKER, &text)
+        .map_err(failed("failed to comment"));
+    approval?;
+    commented?;
+    Ok(Outcome::Checked {
+        has_changeset: analysis.has_changeset,
+    })
+}
+
+/// Brings the approval of the bot's account in line with `has_changeset`, and returns the one that
+/// stands.
+fn update_approval(
+    client: &ForgeClient,
+    number: u64,
+    head: &str,
+    has_changeset: bool,
+) -> Result<Option<Approval>, Failure> {
+    if !has_changeset {
+        client
+            .withdraw_approval(number, DISMISSAL)
+            .map_err(failed("failed to dismiss review"))?;
+        return Ok(None);
+    }
+    let inspected = failed("failed to inspect review state");
+    if let Some(approval) = client.own_approval(number).map_err(inspected)? {
+        return Ok(Some(approval));
+    }
+    let inspected = failed("failed to inspect review state");
+    if !client.can_approve(number).map_err(inspected)? {
+        return Ok(None);
+    }
+    client
+        .approve(number, head)
+        .map(Some)
+        .map_err(failed("failed to submit review"))
+}
+
+/// The end of the comment on GitHub. The bot finds its review without it, but its versions up to
+/// 0.4 do not, and a deployment may go back to one of them.
+fn review_state(approval: Option<&Approval>, head: &str) -> String {
+    let state = json!({
+        "approval_review_id": approval.and_then(|approval| approval.review),
+        "approved_head": approval.map(|_| head),
+    });
+    format!("<!-- sampo-bot:review-state {state} -->\n")
+}
+
+fn analyze(changesets: &AddedChangesets) -> ChangesetAnalysis {
     // The bot has no checkout, so it does not know the tags the configuration allows. The release
     // checks them.
-    let check = ChangesetCheck::new(files, &[]);
+    let check = changesets.check(&[]);
     ChangesetAnalysis {
         has_changeset: check.has_changeset(),
         comment_markdown: check.comment(true),
     }
 }
 
-async fn collect_changeset_files(
-    octo: &octocrab::Octocrab,
-    owner: &str,
-    repo: &str,
-    pr: u64,
-    head_ref: &str,
-) -> Result<Vec<ChangesetFile>> {
-    let mut files = Vec::new();
-    let mut page = octo
-        .pulls(owner, repo)
-        .list_files(pr)
-        .await
-        .map_err(BotError::from_pr_files)?;
-
-    let dir_prefix = ".sampo/changesets/";
-
-    loop {
-        for entry in &page {
-            if !is_new_changeset(entry, dir_prefix) {
-                continue;
-            }
-            let content = extract_changeset_content(octo, owner, repo, entry, head_ref).await?;
-            files.push(ChangesetFile {
-                path: entry.filename.clone(),
-                content,
-            });
-        }
-
-        if let Some(next_page) = octo
-            .get_page::<DiffEntry>(&page.next)
-            .await
-            .map_err(BotError::from_pr_files)?
-        {
-            page = next_page;
-        } else {
-            break;
-        }
-    }
-
-    Ok(files)
-}
-
-fn is_new_changeset(entry: &DiffEntry, dir_prefix: &str) -> bool {
-    entry.filename.starts_with(dir_prefix)
-        && entry.filename.ends_with(".md")
-        && matches!(entry.status, DiffEntryStatus::Added)
-}
-
-async fn extract_changeset_content(
-    octo: &octocrab::Octocrab,
-    owner: &str,
-    repo: &str,
-    entry: &DiffEntry,
-    head_ref: &str,
-) -> Result<String> {
-    if let Some(patch) = &entry.patch
-        && let Some(content) = content_from_patch(patch)
-    {
-        return Ok(content);
-    }
-
-    let mut response = octo
-        .repos(owner, repo)
-        .get_content()
-        .path(&entry.filename)
-        .r#ref(head_ref)
-        .send()
-        .await
-        .map_err(|err| BotError::Internal(format!("failed to fetch changeset content: {err}")))?;
-
-    let items = response.take_items();
-    let content = items
-        .first()
-        .and_then(|item| item.decoded_content())
-        .ok_or_else(|| {
-            BotError::Internal(format!(
-                "failed to decode content for changeset {}",
-                entry.filename
-            ))
-        })?;
-    Ok(content)
-}
-
-fn content_from_patch(patch: &str) -> Option<String> {
-    let mut content = String::new();
-    let mut has_lines = false;
-    for line in patch.lines() {
-        if line.starts_with("@@") || line.starts_with("---") || line.starts_with("+++") {
-            continue;
-        }
-        if line.starts_with('\\') {
-            continue;
-        }
-        if let Some(stripped) = line.strip_prefix('+') {
-            content.push_str(stripped);
-            content.push('\n');
-            has_lines = true;
-        }
-    }
-    if has_lines { Some(content) } else { None }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sampo_core::check::ChangesetFile;
 
     /// The comment for a pull request that adds `files`, as (path, content).
     fn comment(files: &[(&str, &str)]) -> String {
@@ -143,7 +123,7 @@ mod tests {
                 content: content.to_string(),
             })
             .collect();
-        analyze(&files).comment_markdown
+        analyze(&AddedChangesets { files, unread: 0 }).comment_markdown
     }
 
     #[test]
@@ -220,25 +200,5 @@ Detected issues with these files:
             comment(&[malformed, first, tagged, second, empty]),
             format!("{PRESENT}{ISSUES}")
         );
-    }
-
-    #[test]
-    fn content_from_patch_extracts_new_file() {
-        let patch = "\
-diff --git a/.sampo/changesets/example.md b/.sampo/changesets/example.md
-new file mode 100644
-index 0000000..f1c2d3e
---- /dev/null
-+++ b/.sampo/changesets/example.md
-@@ -0,0 +1,5 @@
-+---
-+cargo/example: minor
-+---
-+
-+feat: add new feature
-";
-        let content = content_from_patch(patch).expect("content expected");
-        assert!(content.contains("cargo/example: minor"));
-        assert!(content.contains("feat: add new feature"));
     }
 }

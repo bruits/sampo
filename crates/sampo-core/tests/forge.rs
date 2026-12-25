@@ -5,13 +5,17 @@
 #[path = "common/stand_in.rs"]
 mod stand_in;
 
+use sampo_core::check::{CHANGESETS_DIR, ReadLimit, added_changesets};
 use sampo_core::{
-    Asset, ChangeRequestDetails, CommentOutcome, Forge, ForgeClient, ForgeKind, ReleaseAsset,
-    ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, Token, TreeEntry, TreeSource,
+    Approval, Asset, ChangeRequestDetails, CommentOutcome, FileText, Forge, ForgeClient, ForgeKind,
+    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, Token, TreeEntry,
+    TreeSource,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use stand_in::{Request, StandIn, not_found, ok};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 const KINDS: [ForgeKind; 4] = [
@@ -1137,14 +1141,23 @@ fn a_file_is_read_at_a_commit_from_the_repository_itself() {
             ok(json!({ "content": ENCODED, "encoding": "base64" }).to_string())
         });
         let client = forge.client(kind, "owner/repo");
-        assert_eq!(client.file_at(PATH, "c0ffee").unwrap(), "héllo\n");
+        assert_eq!(
+            client.file_at(PATH, "c0ffee", 7).unwrap(),
+            FileText::Text("héllo\n".into())
+        );
+        assert_eq!(
+            client.file_at(PATH, "c0ffee", 6).unwrap(),
+            FileText::TooLong
+        );
         assert_eq!(forge.requests()[0].credentials, [credential(kind)]);
     }
 
     let submodule = StandIn::serve(|_, _| ok(r#"{"type":"submodule","content":null}"#));
     let client = submodule.client(ForgeKind::Forgejo, "owner/repo");
-    let error = client.file_at("a.md", "c0ffee").unwrap_err().to_string();
-    assert!(error.contains("not a file"), "{error}");
+    assert_eq!(
+        client.file_at("a.md", "c0ffee", 7).unwrap(),
+        FileText::NotAFile
+    );
 }
 
 const MARKER: &str = "<!-- marker -->";
@@ -1309,6 +1322,316 @@ fn a_comment_holds_no_gitlab_quick_action() {
 }
 
 #[test]
+fn a_merge_request_is_read_again_until_gitlab_has_its_diff() {
+    // The number of answers that say it is still being prepared, then the requests to expect.
+    for (unready, requests) in [(0, 1), (1, 2), (usize::MAX, 3)] {
+        let answers = Mutex::new(0);
+        let forge = StandIn::serve(move |_, _| {
+            let mut answers = answers.lock().unwrap();
+            let is_ready = *answers >= unready;
+            *answers += 1;
+            let mut answer: Value =
+                serde_json::from_str(&change_request(ForgeKind::GitLab, None)).unwrap();
+            answer["detailed_merge_status"] =
+                if is_ready { "unchecked" } else { "preparing" }.into();
+            ok(answer.to_string())
+        });
+        let details = forge
+            .client(ForgeKind::GitLab, "owner/repo")
+            .change_request(7);
+        assert_eq!(details.unwrap().head_branch, "topic");
+        assert_eq!(forge.requests().len(), requests);
+    }
+}
+
+#[test]
+fn a_file_that_is_too_long_is_not_downloaded_in_full() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The client gives up on an answer that comes before its request.
+        let mut request = BufReader::new(stream.try_clone().unwrap()).lines();
+        while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\n\r\n{\"content\":\"";
+        stream.write_all(head.as_bytes()).unwrap();
+        let _ = stream.write_all(&[b'a'; 200_000]);
+        // The rest never comes: the client has to stop by itself.
+        let _ = stream.read_to_end(&mut Vec::new());
+    });
+    let forge = Forge {
+        kind: ForgeKind::GitLab,
+        web_url: url.clone(),
+        api_url: url,
+        repository: "owner/repo".into(),
+    };
+    let text = ForgeClient::new(forge, None).file_at("a.md", "c0ffee", 1000);
+    assert_eq!(text.unwrap(), FileText::TooLong);
+}
+
+#[test]
+fn no_more_changesets_are_read_than_the_limit() {
+    let forge = StandIn::serve(|_, path| {
+        let path = path.trim_start_matches("/repos/owner/repo/");
+        if path.starts_with("contents/") {
+            return ok(json!({ "content": "dGV4dA==" }).to_string());
+        }
+        let files = (0..130)
+            .map(|n| json!({ "filename": format!("{CHANGESETS_DIR}{n}.md"), "status": "added" }));
+        let is_first = path.starts_with("pulls/7/files?") && !path.contains("page=2");
+        ok(Value::from_iter(files.filter(|_| is_first)).to_string())
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    let details = ChangeRequestDetails {
+        head_branch: "topic".into(),
+        base_branch: "main".into(),
+        head_commit: "c0ffee".into(),
+        body: String::new(),
+        from_fork: true,
+    };
+    // Each one is four bytes long.
+    let limit = |files, bytes| ReadLimit { files, bytes };
+    for (limit, read) in [
+        (limit(100, usize::MAX), 100),
+        (limit(100, 41), 10),
+        (limit(100, 40), 10),
+        (limit(100, 3), 0),
+        (ReadLimit::NONE, 130),
+    ] {
+        let changesets = added_changesets(&client, 7, &details, CHANGESETS_DIR, limit);
+        let changesets = changesets.unwrap().unwrap();
+        let unread = 130 - read;
+        assert_eq!((changesets.files.len(), changesets.unread), (read, unread));
+
+        let issues = changesets.check(&[]).issues;
+        let found = issues.iter().find(|issue| issue.path == CHANGESETS_DIR);
+        let expected = format!(
+            "too many changesets, or too much text in them. Not counted: {unread}. Shorten them, or \
+             split the PR"
+        );
+        assert_eq!(
+            found.map(|issue| &issue.reason),
+            (unread > 0).then_some(&expected)
+        );
+    }
+}
+
+#[test]
+fn a_read_is_tried_again_and_a_write_is_not() {
+    let forge = StandIn::serve_writes({
+        let reads = Mutex::new(0);
+        move |_, request, _| {
+            let mut reads = reads.lock().unwrap();
+            *reads += i32::from(request.starts_with("GET "));
+            match *reads {
+                3 if request.starts_with("GET ") => ok("[]"),
+                _ => ("502 Bad Gateway", String::new()),
+            }
+        }
+    });
+    let client = forge.client(ForgeKind::GitHub, "owner/repo");
+    assert!(client.approve(7, "c0ffee").is_err());
+    assert_eq!(forge.requests().len(), 1);
+    assert_eq!(client.own_approval(7).unwrap(), None);
+    assert_eq!(forge.requests().len(), 4);
+
+    // A forge that stays down is not asked for ever, and one that refuses is not asked again.
+    for (status, requests) in [("502 Bad Gateway", 3), ("403 Forbidden", 1)] {
+        let forge = StandIn::serve(move |_, _| (status, String::new()));
+        let client = forge.client(ForgeKind::GitHub, "owner/repo");
+        assert!(client.own_approval(7).is_err());
+        assert_eq!(forge.requests().len(), requests);
+    }
+}
+
+/// A review as (id, author, state, flag that is set).
+type Review = (
+    u64,
+    Option<&'static str>,
+    &'static str,
+    Option<&'static str>,
+);
+
+/// A forge whose change request 7, opened by `author`, has `reviews`, and whose token is `sampo`'s,
+/// with the right to write or not.
+fn reviewed(author: &'static str, can_write: bool, reviews: &'static [Review]) -> StandIn {
+    StandIn::serve_writes(move |_, request, _| match request {
+        "GET /user" => ok(r#"{"login":"sampo"}"#),
+        "POST /graphql" => ok(r#"{"data":{"viewer":{"login":"sampo"}}}"#),
+        "GET /repos/owner/repo" => {
+            ok(json!({ "permissions": { "admin": false, "push": can_write } }).to_string())
+        }
+        "GET /repos/owner/repo/pulls/7" => {
+            ok(json!({ "number": 7, "user": { "login": author } }).to_string())
+        }
+        r if r.starts_with("GET /repos/owner/repo/pulls/7/reviews?") => ok(Value::from_iter(
+            reviews.iter().map(|(id, author, state, flag)| {
+                json!({
+                    "id": id, "user": author.map(|login| json!({ "login": login })),
+                    "state": state, "dismissed": *flag == Some("dismissed"),
+                    "stale": *flag == Some("stale"),
+                })
+            }),
+        )
+        .to_string()),
+        "POST /repos/owner/repo/pulls/7/reviews" => ok(r#"{"id":9,"state":"APPROVED"}"#),
+        "PUT /repos/owner/repo/pulls/7/reviews/4/dismissals" => ok("{}"),
+        "DELETE /repos/owner/repo/pulls/7/reviews/4" => ("204 No Content", String::new()),
+        // Review 5 is gone since it was listed.
+        _ => not_found(),
+    })
+}
+
+/// The requests that wrote something, with their body.
+fn writes(forge: &StandIn) -> Vec<(String, String)> {
+    let requests = forge.requests().into_iter();
+    requests
+        .filter(|request| request.method != "GET" && request.path != "/graphql")
+        .map(|request| (format!("{} {}", request.method, request.path), request.body))
+        .collect()
+}
+
+#[test]
+fn only_a_standing_approval_by_the_account_is_its_own() {
+    const OTHERS: &[Review] = &[
+        (1, Some("maintainer"), "APPROVED", None),
+        (2, None, "APPROVED", None),
+        (3, Some("sampo"), "COMMENTED", None),
+        (6, Some("sampo"), "DISMISSED", None),
+        (7, Some("sampo"), "APPROVED", Some("dismissed")),
+    ];
+    const OWN: &[Review] = &[
+        (4, Some("sampo"), "APPROVED", None),
+        (5, Some("sampo"), "APPROVED", None),
+        (8, Some("maintainer"), "APPROVED", None),
+    ];
+    for kind in [ForgeKind::GitHub, ForgeKind::Forgejo, ForgeKind::Gitea] {
+        let forge = reviewed("ann", true, OTHERS);
+        let client = forge.client(kind, "owner/repo");
+        assert_eq!(client.own_approval(7).unwrap(), None, "{kind}");
+        client.withdraw_approval(7, "Gone.").unwrap();
+        assert_eq!(writes(&forge), []);
+
+        let forge = reviewed("ann", true, OWN);
+        let client = forge.client(kind, "owner/repo");
+        let latest = Approval { review: Some(5) };
+        assert_eq!(client.own_approval(7).unwrap(), Some(latest), "{kind}");
+        client.withdraw_approval(7, "Gone.").unwrap();
+        let expected = [4, 5].map(|id| {
+            let review = format!("/repos/owner/repo/pulls/7/reviews/{id}");
+            match kind {
+                ForgeKind::GitHub => (
+                    format!("PUT {review}/dismissals"),
+                    r#"{"message":"Gone."}"#.to_string(),
+                ),
+                _ => (format!("DELETE {review}"), String::new()),
+            }
+        });
+        assert_eq!(writes(&forge), expected);
+    }
+}
+
+#[test]
+fn an_outdated_approval_does_not_stand_and_can_be_withdrawn() {
+    const OUTDATED: &[Review] = &[(4, Some("sampo"), "APPROVED", Some("stale"))];
+    for kind in [ForgeKind::Forgejo, ForgeKind::Gitea] {
+        let forge = reviewed("ann", true, OUTDATED);
+        let client = forge.client(kind, "owner/repo");
+        assert_eq!(client.own_approval(7).unwrap(), None, "{kind}");
+        let removed = "DELETE /repos/owner/repo/pulls/7/reviews/4".to_string();
+        client.withdraw_approval(7, "Gone.").unwrap();
+        assert_eq!(writes(&forge), [(removed, String::new())]);
+    }
+}
+
+#[test]
+fn an_approval_counts_for_who_can_write_and_is_not_the_author() {
+    for kind in [ForgeKind::Forgejo, ForgeKind::Gitea] {
+        for (author, can_write, expected) in [
+            ("ann", true, true),
+            ("ann", false, false),
+            ("sampo", true, false),
+        ] {
+            let forge = reviewed(author, can_write, &[]);
+            let client = forge.client(kind, "owner/repo");
+            assert_eq!(client.can_approve(7).unwrap(), expected, "{kind} {author}");
+        }
+        // What a request without a token gets.
+        let forge = StandIn::serve(|_, _| ok("{}"));
+        assert!(!forge.client(kind, "owner/repo").can_approve(7).unwrap());
+    }
+
+    let github = reviewed("ann", false, &[]);
+    let client = github.client(ForgeKind::GitHub, "owner/repo");
+    assert!(client.can_approve(7).unwrap());
+    assert!(github.requests().is_empty());
+}
+
+#[test]
+fn an_approval_names_the_commit_where_the_forge_checks_it() {
+    for (kind, payload) in [
+        (ForgeKind::GitHub, json!({ "event": "APPROVE" })),
+        (
+            ForgeKind::Forgejo,
+            json!({ "event": "APPROVED", "commit_id": "c0ffee" }),
+        ),
+        (
+            ForgeKind::Gitea,
+            json!({ "event": "APPROVED", "commit_id": "c0ffee" }),
+        ),
+    ] {
+        let forge = reviewed("ann", true, &[]);
+        let client = forge.client(kind, "owner/repo");
+        let approval = client.approve(7, "c0ffee").unwrap();
+        assert_eq!(approval, Approval { review: Some(9) });
+        let call = "POST /repos/owner/repo/pulls/7/reviews".to_string();
+        assert_eq!(writes(&forge), [(call, payload.to_string())]);
+        assert_eq!(forge.requests()[0].credentials, [credential(kind)]);
+    }
+}
+
+#[test]
+fn gitlab_says_where_the_account_stands_on_a_merge_request() {
+    for (approved, can_approve) in [(false, true), (true, false), (false, false)] {
+        let forge = StandIn::serve_writes(move |_, request, _| {
+            match request.strip_prefix("GET /projects/owner%2Frepo/merge_requests/7/") {
+                Some("approvals") => ok(json!({
+                    "user_has_approved": approved, "user_can_approve": can_approve,
+                    "approved": true, "approved_by": [],
+                })
+                .to_string()),
+                Some(_) => not_found(),
+                None => ("201 Created", "{}".into()),
+            }
+        });
+        let client = forge.client(ForgeKind::GitLab, "owner/repo");
+        let own = approved.then_some(Approval { review: None });
+        assert_eq!(client.own_approval(7).unwrap(), own);
+        assert_eq!(client.can_approve(7).unwrap(), can_approve);
+
+        client.withdraw_approval(7, "Gone.").unwrap();
+        client.approve(7, "c0ffee").unwrap();
+        let at = "POST /projects/owner%2Frepo/merge_requests/7";
+        let mut expected = vec![(format!("{at}/approve"), r#"{"sha":"c0ffee"}"#.to_string())];
+        if approved {
+            expected.insert(0, (format!("{at}/unapprove"), String::new()));
+        }
+        assert_eq!(writes(&forge), expected);
+    }
+}
+
+#[test]
+fn a_client_told_its_account_does_not_ask_for_it() {
+    let marked = format!("{MARKER}\nold");
+    let forge = commented(ForgeKind::GitHub, &[(5, Some("app[bot]"), &marked)], false);
+    let client = forge
+        .client(ForgeKind::GitHub, "owner/repo")
+        .acting_as("app[bot]");
+    let outcome = client.upsert_comment(7, MARKER, "new").unwrap();
+    assert_eq!(outcome, CommentOutcome::Updated);
+}
+
+#[test]
 fn the_token_of_a_check_never_leaves_the_instance() {
     let elsewhere = StandIn::serve(|_, _| ok("[]"));
     for kind in KINDS {
@@ -1317,8 +1640,11 @@ fn the_token_of_a_check_never_leaves_the_instance() {
         let client = forge.client(kind, "owner/repo");
         assert!(client.change_request(7).is_err());
         assert!(client.added_files(7, "").is_err());
-        assert!(client.file_at("a.md", "c0ffee").is_err());
+        assert!(client.file_at("a.md", "c0ffee", 7).is_err());
         assert!(client.upsert_comment(7, MARKER, "new").is_err());
+        assert!(client.own_approval(7).is_err());
+        assert!(client.approve(7, "c0ffee").is_err());
+        assert!(client.withdraw_approval(7, "Gone.").is_err());
     }
     assert!(elsewhere.requests().is_empty());
 }
@@ -2253,7 +2579,10 @@ fn live_check(client: &ForgeClient, number: u64) {
     for path in &changesets {
         println!(
             "{path}\n{}",
-            client.file_at(path, &details.head_commit).unwrap()
+            match client.file_at(path, &details.head_commit, 10_000).unwrap() {
+                FileText::Text(text) => text,
+                other => panic!("{other:?}"),
+            }
         );
     }
 

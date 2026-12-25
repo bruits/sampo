@@ -1335,6 +1335,37 @@ fn check_comments_on_the_pull_request_of_the_job() {
     }
 }
 
+/// The comment repeats the text of a changeset for each package it names, and anyone can open a pull
+/// request from a fork.
+#[test]
+fn check_cuts_a_comment_no_forge_would_take() {
+    let entries: String = (0..2300).map(|n| format!("cargo/p{n}: minor\n")).collect();
+    let changeset = format!("---\n{entries}---\n\n{}\n", "a".repeat(30_000));
+    let request = OpenRequest {
+        branch: "topic",
+        from_fork: true,
+        added: Box::leak(Box::new([(CHANGESET.0, &*changeset.leak())])),
+        ..OpenRequest::default()
+    };
+    let api = request.serve();
+    let ws = topic(&[]);
+    let job = PullRequestJob::new("GITHUB_ACTIONS", "pull_request_target", request);
+    let output = job.run(&ws, &["--require"], &api.url, Some("top-secret"));
+    assert_success(&output);
+
+    let requests = api.requests().into_iter();
+    let mut comments = requests.filter(|request| request.path.ends_with("/issues/7/comments"));
+    let comment = comments.next().unwrap().json()["body"].to_string();
+    assert!(comment.len() < 65_536, "{}", comment.len());
+    for text in [comment, stdout(&output)] {
+        assert!(
+            text.contains("Left out: the changes of 2300 packages."),
+            "{}",
+            text.len()
+        );
+    }
+}
+
 #[test]
 fn check_fails_without_a_changeset_only_when_asked() {
     for (added, args, succeeds) in [

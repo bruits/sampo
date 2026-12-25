@@ -49,7 +49,7 @@ impl<'a> Checkout<'a> {
             let fix = if self.job_forge_only {
                 "the runner has to set GITHUB_REPOSITORY"
             } else {
-                "set kind and url under [forge] in .sampo/config.toml, and repository if the origin remote does not name it"
+                "set kind under [forge] in .sampo/config.toml, and url and repository if the origin remote does not give them (an instance under a path needs url)"
             };
             SampoError::Config(format!(
                 "cannot tell which repository to use: {fix}"
@@ -541,7 +541,11 @@ mod tests {
             job_forge_only,
         };
         let error = |checkout: &Checkout| checkout.client().err().unwrap().to_string();
-        assert!(error(&no_forge(false)).contains("[forge]"));
+        let no_section = error(&no_forge(false));
+        assert!(
+            no_section.contains("set kind under [forge]"),
+            "{no_section}"
+        );
         let no_job_forge = error(&no_forge(true));
         assert!(
             no_job_forge.contains("GITHUB_REPOSITORY") && !no_job_forge.contains("[forge]"),

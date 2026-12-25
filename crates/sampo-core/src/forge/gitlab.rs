@@ -1,9 +1,9 @@
 //! GitLab's REST API (v4).
 
 use super::client::{
-    Asset, ChangeRequest, ChangeRequestDetails, Comment, ForgeClient, NewFile, Release,
-    ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository, checked_sha256,
-    decoded_text, with_query,
+    Approval, Asset, ChangeRequest, ChangeRequestDetails, Comment, FileText, ForgeClient, NewFile,
+    READ_RETRIES, Release, ReleaseAsset, ReleaseOutcome, ReleaseRequest, ReleaseState, Repository,
+    checked_sha256, with_query,
 };
 use crate::errors::Result;
 use reqwest::{Method, StatusCode, Url};
@@ -12,8 +12,13 @@ use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::thread::sleep;
+use std::time::Duration;
 
 const PER_PAGE: usize = 100;
+
+/// A merge request took at most 0.2 seconds to get its diff on a local GitLab 19.7.
+const PREPARATION: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
 struct MergeRequest {
@@ -78,6 +83,8 @@ struct MergeRequestAnswer {
     source_branch: String,
     target_branch: String,
     sha: String,
+    /// `preparing` until GitLab has computed the diff.
+    detailed_merge_status: Option<String>,
     /// Null once the fork is deleted.
     source_project_id: Option<u64>,
     target_project_id: u64,
@@ -89,11 +96,6 @@ struct Diff {
     new_path: String,
     new_file: bool,
     renamed_file: bool,
-}
-
-#[derive(Deserialize)]
-struct FileAnswer {
-    content: String,
 }
 
 #[derive(Deserialize)]
@@ -333,7 +335,17 @@ pub(super) fn ensure_merge_request(
 
 pub(super) fn merge_request(client: &ForgeClient, number: u64) -> Result<ChangeRequestDetails> {
     let url = project_url(client, &["merge_requests", &number.to_string()])?;
-    let request: MergeRequestAnswer = client.json(url, "read the merge request")?;
+    let read =
+        || -> Result<MergeRequestAnswer> { client.json(url.clone(), "read the merge request") };
+    let mut request = read()?;
+    // Just after GitLab creates it, the list of its files can still be empty.
+    for _ in 0..READ_RETRIES {
+        if request.detailed_merge_status.as_deref() != Some("preparing") {
+            break;
+        }
+        sleep(PREPARATION);
+        request = read()?;
+    }
     Ok(ChangeRequestDetails {
         head_branch: request.source_branch,
         base_branch: request.target_branch,
@@ -365,11 +377,15 @@ pub(super) fn added_files(client: &ForgeClient, number: u64) -> Result<Vec<NewFi
         .collect())
 }
 
-pub(super) fn file_at(client: &ForgeClient, path: &str, commit: &str) -> Result<String> {
-    let action = format!("read {path:?} at {commit}");
+pub(super) fn file_at(
+    client: &ForgeClient,
+    path: &str,
+    commit: &str,
+    max_bytes: usize,
+) -> Result<FileText> {
     let url = project_url(client, &["repository", "files", path])?;
-    let file: FileAnswer = client.json(with_query(url, &[("ref", commit)]), &action)?;
-    decoded_text(&file.content).map_err(|e| client.error(&action, e))
+    let url = with_query(url, &[("ref", commit)]);
+    client.file(url, &format!("read {path:?} at {commit}"), max_bytes)
 }
 
 pub(super) fn check_comment_token(client: &ForgeClient) -> Result<()> {
@@ -448,6 +464,53 @@ pub(super) fn write_comment(
             "comment on the merge request",
         )
         .map(drop)
+}
+
+/// Where the account of the token stands on a merge request.
+#[derive(Deserialize)]
+struct Approvals {
+    user_has_approved: bool,
+    /// False once it has approved.
+    user_can_approve: bool,
+}
+
+fn approvals(client: &ForgeClient, number: u64) -> Result<Approvals> {
+    let number = number.to_string();
+    let url = project_url(client, &["merge_requests", &number, "approvals"])?;
+    client.json(url, "read the approvals of the merge request")
+}
+
+pub(super) fn own_approval(client: &ForgeClient, number: u64) -> Result<Option<Approval>> {
+    let approvals = approvals(client, number)?;
+    Ok(approvals
+        .user_has_approved
+        .then_some(Approval { review: None }))
+}
+
+pub(super) fn can_approve(client: &ForgeClient, number: u64) -> Result<bool> {
+    Ok(approvals(client, number)?.user_can_approve)
+}
+
+pub(super) fn approve(client: &ForgeClient, number: u64, commit: &str) -> Result<Approval> {
+    let url = project_url(client, &["merge_requests", &number.to_string(), "approve"])?;
+    client.write::<IgnoredAny>(
+        Method::POST,
+        url,
+        &json!({ "sha": commit }),
+        "approve the merge request",
+    )?;
+    Ok(Approval { review: None })
+}
+
+pub(super) fn withdraw_approval(client: &ForgeClient, number: u64) -> Result<()> {
+    const ACTION: &str = "take back the approval of the merge request";
+
+    if own_approval(client, number)?.is_none() {
+        return Ok(());
+    }
+    let number = number.to_string();
+    let url = project_url(client, &["merge_requests", &number, "unapprove"])?;
+    client.send(client.request(Method::POST, url, ACTION)?, ACTION)
 }
 
 pub(super) fn account(client: &ForgeClient) -> Result<String> {
