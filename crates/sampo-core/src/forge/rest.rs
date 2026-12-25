@@ -366,9 +366,10 @@ pub(super) fn ensure_release(
                     });
                 }
                 Ok(release) => release,
-                // Another run may have created it since the lookup.
+                // Another run may have published it since the lookup. A draft that new is one it
+                // is still filling.
                 Err(refusal) => match find_release(client, request.tag) {
-                    Ok(Some(release)) => release,
+                    Ok(Some(release)) if !release.draft => release,
                     _ => return Err(refusal),
                 },
             }
