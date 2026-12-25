@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "sampo"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "clap",
  "ctrlc",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "sampo-github-action"
-version = "0.25.0"
+version = "0.25.1"
 dependencies = [
  "glob",
  "rustc-hash",
