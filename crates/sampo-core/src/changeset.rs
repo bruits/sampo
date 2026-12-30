@@ -140,6 +140,7 @@ pub fn load_changesets(dir: &Path, allowed_tags: &[String]) -> Result<Vec<Change
             out.push(changeset);
         }
     }
+    out.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(out)
 }
 
@@ -383,6 +384,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let changesets = load_changesets(temp.path(), &[]).unwrap();
         assert!(changesets.is_empty());
+    }
+
+    #[test]
+    fn load_changesets_orders_by_filename() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["zeta.md", "alpha.md", "middle.md"] {
+            fs::write(temp.path().join(name), "---\ntest: patch\n---\n\nChange\n").unwrap();
+        }
+
+        let changesets = load_changesets(temp.path(), &[]).unwrap();
+        let names: Vec<_> = changesets
+            .iter()
+            .map(|changeset| changeset.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["alpha.md", "middle.md", "zeta.md"]);
     }
 
     // Additional tests for comprehensive coverage
